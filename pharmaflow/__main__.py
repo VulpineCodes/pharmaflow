@@ -19,6 +19,28 @@ def _close_store(store):
     if callable(close):
         close()
 
+def _print_replay_preview(preview, first_line, closing_note):
+    """Print a ReplayPreview (M21/M22 dry runs) as human lines."""
+    import json as _json
+    print(first_line)
+    print(f"  source: {preview.topic} "
+          f"partition={preview.partition} offset={preview.offset} "
+          f"recorded_at={preview.recorded_at}")
+    for err in preview.errors:
+        print(f"  dead-lettered because: {err}")
+    print(f"  original event: "
+          f"{_json.dumps(preview.original_event, default=str)}")
+    print(f"  corrected event: "
+          f"{_json.dumps(preview.corrected_event, default=str)}")
+    if preview.valid:
+        print("  validation: valid — a real replay would publish "
+              "the corrected event above")
+    else:
+        print("  validation: INVALID — a real replay would fail:")
+        for err in preview.validation_errors:
+            print(f"    - {err}")
+    print(closing_note)
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="pharmaflow", description="PharmaFlow ingestion CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -57,22 +79,34 @@ def main(argv=None) -> int:
     p_scr.add_argument("--latest", action="store_true", help="Show only the most recent run")
     p_scr.add_argument("--limit", type=int, default=20, help="Runs to show (default: 20, max: 100)")
     p_scr.add_argument("--json", action="store_true", help="Print runs as JSON instead of human-readable lines")
-    p_dl = sub.add_parser("dead-letters", help="List recorded dead letters, newest first (M12)")
+    p_dl = sub.add_parser("dead-letters", help="List recorded dead letters, newest first (M12, M16: each row carries its replay status; M17: and its replay outcome)")
     p_dl.add_argument("--db", required=True, help="SQLite database file written by a previous `stream-consume` run")
     p_dl.add_argument("--group", default=None, help="Show only dead letters for this consumer group")
+    p_dl.add_argument("--replay-status", default=None, choices=["replayed", "not_replayed"], help="Show only dead letters with this replay status (M16; not_replayed = never replayed for its group)")
+    p_dl.add_argument("--replay-outcome", default=None, choices=["not_replayed", "pending", "applied", "duplicate", "dead_lettered"], help="Show only dead letters whose latest replay has this outcome (M17; not_replayed = never replayed for its group, pending = replayed but not consumed yet)")
     p_dl.add_argument("--latest", action="store_true", help="Show only the most recent dead letter")
     p_dl.add_argument("--limit", type=int, default=20, help="Dead letters to show (default: 20, max: 100)")
     p_dl.add_argument("--json", action="store_true", help="Print dead letters as JSON instead of human-readable lines")
-    p_dlr = sub.add_parser("dead-letter-replay", help="Re-publish a recorded dead letter with corrections (M13)")
+    p_dlr = sub.add_parser("dead-letter-replay", help="Re-publish a recorded dead letter with corrections (M13; --dry-run previews it, M22)")
     p_dlr.add_argument("--db", required=True, help="SQLite database file holding the recorded dead letter")
     p_dlr.add_argument("--log-dir", required=True, help="Broker log directory holding the original record")
     p_dlr.add_argument("--id", type=int, required=True, help="Dead-letter record id (see `dead-letters`)")
     p_dlr.add_argument("--corrections", default=None, help="JSON object of field overrides applied to the original payload (omit to re-publish unchanged)")
     p_dlr.add_argument("--group", default=None, help="Consumer group to record the replay for (default: the dead letter's group)")
-    p_dlrs = sub.add_parser("dead-letter-replays", help="List recorded dead-letter replays, newest first (M13)")
+    p_dlr.add_argument("--dry-run", action="store_true", help="Preview only: show the corrected payload a replay of this letter would publish, publishing and recording nothing (M22)")
+    p_dlr.add_argument("--json", action="store_true", help="With --dry-run, print the preview as JSON instead of human-readable lines")
+    p_dlro = sub.add_parser("dead-letter-replay-oldest", help="Re-publish a group's oldest unreplayed dead letter, without knowing its id (M20; --dry-run previews it, M21)")
+    p_dlro.add_argument("--db", required=True, help="SQLite database file holding the recorded dead letters")
+    p_dlro.add_argument("--log-dir", required=True, help="Broker log directory holding the original record")
+    p_dlro.add_argument("--group", required=True, help="Consumer group whose oldest unreplayed dead letter to replay")
+    p_dlro.add_argument("--corrections", default=None, help="JSON object of field overrides applied to the original payload (omit to re-publish unchanged)")
+    p_dlro.add_argument("--dry-run", action="store_true", help="Preview only: show the letter replay-oldest would replay and the corrected payload, publishing and recording nothing (M21)")
+    p_dlro.add_argument("--json", action="store_true", help="With --dry-run, print the preview as JSON instead of human-readable lines")
+    p_dlrs = sub.add_parser("dead-letter-replays", help="List recorded dead-letter replays, newest first (M13, M15: each row carries its outcome status)")
     p_dlrs.add_argument("--db", required=True, help="SQLite database file written by a previous `dead-letter-replay` run")
     p_dlrs.add_argument("--dead-letter-id", type=int, default=None, help="Show only replays of this dead letter")
     p_dlrs.add_argument("--group", default=None, help="Show only replays for this consumer group")
+    p_dlrs.add_argument("--outcome", default=None, choices=["pending", "applied", "duplicate", "dead_lettered"], help="Show only replays with this outcome status (M15; pending = not consumed yet)")
     p_dlrs.add_argument("--latest", action="store_true", help="Show only the most recent replay")
     p_dlrs.add_argument("--limit", type=int, default=20, help="Replays to show (default: 20, max: 100)")
     p_dlrs.add_argument("--json", action="store_true", help="Print replays as JSON instead of human-readable lines")
@@ -84,6 +118,10 @@ def main(argv=None) -> int:
     p_ro.add_argument("--latest", action="store_true", help="Show only the most recent outcome")
     p_ro.add_argument("--limit", type=int, default=20, help="Outcomes to show (default: 20, max: 100)")
     p_ro.add_argument("--json", action="store_true", help="Print outcomes as JSON instead of human-readable lines")
+    p_dls = sub.add_parser("dead-letter-summary", help="Dead-letter queue counts per consumer group, by replay outcome (M18)")
+    p_dls.add_argument("--db", required=True, help="SQLite database file written by a previous `stream-consume` run")
+    p_dls.add_argument("--group", default=None, help="Show only the summary for this consumer group")
+    p_dls.add_argument("--json", action="store_true", help="Print the summary as JSON instead of human-readable lines")
     p_sm = sub.add_parser("stream-metrics", help="Prometheus text for stream lag + DLQ size, read from the broker (M8)")
     p_sm.add_argument("--log-dir", required=True, help="Broker log directory written by stream-produce")
     p_sm.add_argument("--group", action="append", default=[], help="Consumer group to report lag for (repeatable; omit for DLQ only)")
@@ -162,7 +200,11 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "dead-letter-replay":
         import json as _json
-        from pharmaflow.streaming import EventValidationError, replay_dead_letter
+        from pharmaflow.streaming import (
+            EventValidationError,
+            preview_dead_letter_replay,
+            replay_dead_letter,
+        )
         if not Path(args.db).exists():
             print(f"ERROR: database not found: {args.db}"); return 2
         corrections = None
@@ -173,6 +215,25 @@ def main(argv=None) -> int:
                 print(f"ERROR: --corrections is not valid JSON: {exc}"); return 2
             if not isinstance(corrections, dict):
                 print("ERROR: --corrections must be a JSON object"); return 2
+        if args.dry_run:
+            try:
+                preview = preview_dead_letter_replay(
+                    args.log_dir, args.db, args.id,
+                    corrections=corrections, group=args.group)
+            except ValueError as exc:
+                print(f"ERROR: {exc}"); return 2
+            if args.json:
+                print(_json.dumps(preview.to_dict(), indent=2, default=str))
+                return 0
+            _print_replay_preview(
+                preview,
+                f"Preview (dry run): dead letter "
+                f"#{preview.dead_letter_id} "
+                f"(event_id={preview.event_id or '(none)'}) "
+                f"for group {preview.group}",
+                "  dry run: nothing published, nothing recorded; "
+                "the letter stays replayable")
+            return 0
         try:
             replay = replay_dead_letter(
                 args.log_dir, args.db, args.id,
@@ -185,6 +246,61 @@ def main(argv=None) -> int:
         except ValueError as exc:
             print(f"ERROR: {exc}"); return 2
         print(f"Replayed dead letter #{replay.dead_letter_id} "
+              f"(event_id={replay.event_id}) as replay #{replay.replay_id}")
+        print(f"  published to {replay.topic} partition={replay.partition} "
+              f"offset={replay.offset} group={replay.group}")
+        print("  outcome is decided by the next stream-consume run "
+              "(applied / duplicate / dead-lettered again)")
+        return 0
+    if args.cmd == "dead-letter-replay-oldest":
+        import json as _json
+        from pharmaflow.streaming import (
+            EventValidationError,
+            preview_oldest_dead_letter_replay,
+            replay_oldest_dead_letter,
+        )
+        if not Path(args.db).exists():
+            print(f"ERROR: database not found: {args.db}"); return 2
+        corrections = None
+        if args.corrections:
+            try:
+                corrections = _json.loads(args.corrections)
+            except _json.JSONDecodeError as exc:
+                print(f"ERROR: --corrections is not valid JSON: {exc}"); return 2
+            if not isinstance(corrections, dict):
+                print("ERROR: --corrections must be a JSON object"); return 2
+        if args.dry_run:
+            try:
+                preview = preview_oldest_dead_letter_replay(
+                    args.log_dir, args.db, args.group,
+                    corrections=corrections)
+            except ValueError as exc:
+                print(f"ERROR: {exc}"); return 2
+            if args.json:
+                print(_json.dumps(preview.to_dict(), indent=2, default=str))
+                return 0
+            _print_replay_preview(
+                preview,
+                f"Preview (dry run): oldest unreplayed dead letter "
+                f"#{preview.dead_letter_id} "
+                f"(event_id={preview.event_id or '(none)'}) "
+                f"for group {preview.group}",
+                "  dry run: nothing published, nothing recorded; "
+                "the letter stays the replay-oldest candidate")
+            return 0
+        try:
+            replay = replay_oldest_dead_letter(
+                args.log_dir, args.db, args.group,
+                corrections=corrections)
+        except EventValidationError as exc:
+            print("ERROR: corrected event still fails validation:")
+            for err in exc.errors:
+                print(f"  - {err}")
+            return 2
+        except ValueError as exc:
+            print(f"ERROR: {exc}"); return 2
+        print(f"Replayed oldest unreplayed dead letter "
+              f"#{replay.dead_letter_id} "
               f"(event_id={replay.event_id}) as replay #{replay.replay_id}")
         print(f"  published to {replay.topic} partition={replay.partition} "
               f"offset={replay.offset} group={replay.group}")
@@ -205,25 +321,36 @@ def main(argv=None) -> int:
                 replays = store.list_dead_letter_replays(
                     dead_letter_id=args.dead_letter_id,
                     group=args.group, limit=args.limit)
+            # M15: one query for the whole listing — each replay's
+            # latest outcome for its own group, None while pending.
+            statuses = store.latest_outcomes_for_replays(replays)
         finally:
             store.close()
+        rows = [
+            (r, statuses.get(r.replay_id).outcome
+             if statuses.get(r.replay_id) is not None else "pending")
+            for r in replays
+        ]
+        if args.outcome is not None:
+            rows = [(r, s) for r, s in rows if s == args.outcome]
         if args.json:
             print(_json.dumps([
                 {"replay_id": r.replay_id, "dead_letter_id": r.dead_letter_id,
                  "group": r.group, "event_id": r.event_id,
                  "topic": r.topic, "partition": r.partition,
                  "offset": r.offset, "corrected_event": r.corrected_event,
-                 "replayed_at": r.replayed_at}
-                for r in replays
+                 "replayed_at": r.replayed_at, "outcome": s}
+                for r, s in rows
             ], indent=2, default=str))
             return 0
-        if not replays:
+        if not rows:
             print("No dead-letter replays recorded.")
             return 0
-        for r in replays:
+        for r, s in rows:
             print(f"#{r.replay_id} dead_letter=#{r.dead_letter_id} group={r.group} "
                   f"event_id={r.event_id or '(none)'} replayed_at={r.replayed_at} "
-                  f"{r.topic} partition={r.partition} offset={r.offset}")
+                  f"{r.topic} partition={r.partition} offset={r.offset} "
+                  f"outcome={s}")
         return 0
     if args.cmd == "dead-letters":
         import json as _json
@@ -236,25 +363,81 @@ def main(argv=None) -> int:
                 letters = [latest] if latest is not None else []
             else:
                 letters = store.list_dead_letters(group=args.group, limit=args.limit)
+            # M16: one query for the whole listing — each letter's
+            # latest replay for its own group, None when not replayed.
+            # M17: the same call also pairs each replay with its
+            # latest outcome for the letter's group (None = pending).
+            pairs = store.latest_replay_outcomes_for_dead_letters(letters)
         finally:
             store.close()
+
+        def _replay_outcome(pair):
+            replay, outcome = pair
+            if replay is None:
+                return "not_replayed"
+            if outcome is None:
+                return "pending"
+            return outcome.outcome
+
+        rows = [
+            (r, pairs.get(r.record_id, (None, None))) for r in letters
+        ]
+        if args.replay_status is not None:
+            rows = [(r, pair) for r, pair in rows
+                    if ("replayed" if pair[0] is not None else "not_replayed")
+                    == args.replay_status]
+        if args.replay_outcome is not None:
+            rows = [(r, pair) for r, pair in rows
+                    if _replay_outcome(pair) == args.replay_outcome]
         if args.json:
             print(_json.dumps([
                 {"record_id": r.record_id, "group": r.group,
                  "event_id": r.event_id, "errors": r.errors,
                  "topic": r.topic, "partition": r.partition,
-                 "offset": r.offset, "recorded_at": r.recorded_at}
-                for r in letters
+                 "offset": r.offset, "recorded_at": r.recorded_at,
+                 "replay_status": "replayed" if pair[0] is not None else "not_replayed",
+                 "latest_replay_id": pair[0].replay_id if pair[0] is not None else None,
+                 "replay_outcome": _replay_outcome(pair)}
+                for r, pair in rows
             ], indent=2, default=str))
             return 0
-        if not letters:
+        if not rows:
             print("No dead letters recorded.")
             return 0
-        for r in letters:
+        for r, pair in rows:
             errors = "; ".join(r.errors)
+            replay = f"replay=#{pair[0].replay_id}" if pair[0] is not None else "replay=none"
             print(f"#{r.record_id} group={r.group} event_id={r.event_id or '(none)'} "
                   f"recorded_at={r.recorded_at} {r.topic} partition={r.partition} offset={r.offset} "
-                  f"errors: {errors}")
+                  f"{replay} outcome={_replay_outcome(pair)} errors: {errors}")
+        return 0
+    if args.cmd == "dead-letter-summary":
+        import json as _json
+        if not Path(args.db).exists():
+            print(f"ERROR: database not found: {args.db}"); return 2
+        store = SqliteStore(args.db)
+        try:
+            summary = store.dead_letter_queue_summary(group=args.group)
+        finally:
+            store.close()
+        rows = [{"group": g, **summary[g]} for g in sorted(summary)]
+        if args.json:
+            print(_json.dumps(rows, indent=2, default=str))
+            return 0
+        if not rows:
+            print("No dead letters recorded.")
+            return 0
+        for row in rows:
+            oldest = row["oldest_unresolved_at"]
+            if oldest is None:
+                oldest_text = "oldest_unresolved=none"
+            else:
+                oldest_text = (f"oldest_unresolved={oldest} "
+                               f"({row['oldest_unresolved_age_seconds']}s ago)")
+            print(f"group={row['group']} total={row['total']} "
+                  f"not_replayed={row['not_replayed']} pending={row['pending']} "
+                  f"applied={row['applied']} duplicate={row['duplicate']} "
+                  f"dead_lettered={row['dead_lettered']} {oldest_text}")
         return 0
     if args.cmd == "stream-consumption":
         import json as _json

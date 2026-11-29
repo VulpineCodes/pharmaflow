@@ -1097,6 +1097,132 @@ class DeadLetterReplay:
         }
 
 
+@dataclass
+class ReplayPreview:
+    """A dry-run preview of a dead-letter replay (M21/M22).
+
+    What a replay *would* do, computed without publishing or
+    recording anything: which dead letter it would replay
+    (``dead_letter_id``, with the original record's source
+    coordinates and the errors that dead-lettered it), the
+    original payload as read back from the broker, and the
+    corrected payload the corrections produce. ``valid`` says
+    whether that corrected payload passes the same
+    :func:`parse_event` rules and event-id rule a real replay
+    applies; when it does, ``corrected_event`` is exactly the
+    payload a replay would publish (the parsed event's
+    ``to_dict()``), and when it does not, ``corrected_event`` is
+    the attempted overlay and ``validation_errors`` says why it
+    would fail. A valid preview is a statement about the
+    *payload* only: whether the replayed event then applies,
+    duplicates, or dead-letters again at consume time (e.g. a
+    sale for a SKU that still does not exist) is decided by the
+    next consume run, exactly as for a real replay.
+    """
+
+    dead_letter_id: int
+    group: str
+    event_id: str
+    topic: str
+    partition: int
+    offset: int
+    errors: list[str]
+    recorded_at: str
+    original_event: dict[str, Any]
+    corrected_event: dict[str, Any]
+    valid: bool
+    validation_errors: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": True,
+            "dead_letter_id": self.dead_letter_id,
+            "group": self.group,
+            "event_id": self.event_id,
+            "topic": self.topic,
+            "partition": self.partition,
+            "offset": self.offset,
+            "errors": list(self.errors),
+            "recorded_at": self.recorded_at,
+            "original_event": dict(self.original_event),
+            "corrected_event": dict(self.corrected_event),
+            "valid": self.valid,
+            "validation_errors": list(self.validation_errors),
+        }
+
+
+def _prepare_replay(broker: FileLogBroker, store, record_id: int,
+                    corrections: dict[str, Any] | None) -> dict[str, Any]:
+    """Load a dead letter and compute its corrected payload (M13/M21).
+
+    Shared by :func:`replay_dead_letter` (which publishes the
+    result) and the M21/M22 previews (which do not), so they can
+    never disagree about what a replay would publish. Structural
+    problems raise :class:`ValueError` exactly as a replay would:
+    no such dead letter, the original record missing from the
+    broker log, or a broker record at the letter's coordinates
+    carrying a different event id. Payload problems do not raise
+    here; they come back in ``validation_errors`` with
+    ``event`` set to ``None`` — ``event_id_error_kind`` is
+    ``"changed"`` when a correction tried to change the event id
+    (a replay rejects that as unproceedable) and ``"missing"``
+    when the original record carried no event id and the
+    corrections supplied none (a replay rejects that as a
+    validation failure).
+    """
+    letter = store.get_dead_letter(record_id)
+    if letter is None:
+        raise ValueError(f"no dead letter recorded with id {record_id}")
+    records = broker.read(letter.topic, letter.partition,
+                          letter.offset, max_records=1)
+    if not records:
+        raise ValueError(
+            f"original record for dead letter #{record_id} is not in "
+            f"the broker log ({letter.topic} partition {letter.partition} "
+            f"offset {letter.offset}); check --log-dir")
+    original = records[0].value
+    if letter.event_id and str(original.get("event_id") or "") != letter.event_id:
+        raise ValueError(
+            f"broker record at dead letter #{record_id}'s coordinates "
+            f"carries event_id {str(original.get('event_id') or '')!r}, "
+            f"not the recorded {letter.event_id!r}; refusing to replay")
+    base = dict(original) if isinstance(original, dict) else {}
+    corrected = dict(base)
+    corrected.update(corrections or {})
+    new_event_id = str(corrected.get("event_id") or "").strip()
+    validation_errors: list[str] = []
+    event_id_error_kind: str | None = None
+    event: StreamEvent | None = None
+    if letter.event_id and new_event_id != letter.event_id:
+        event_id_error_kind = "changed"
+        validation_errors.append(
+            "corrections must not change event_id "
+            f"({letter.event_id!r} -> {new_event_id!r}); the event id "
+            "is the dedupe key")
+        try:
+            parse_event(corrected)
+        except EventValidationError as exc:
+            validation_errors.extend(exc.errors)
+    elif not letter.event_id and not new_event_id:
+        event_id_error_kind = "missing"
+        validation_errors.append(
+            "event_id is required (the original record carried none; "
+            "supply it in the corrections)")
+    else:
+        try:
+            event = parse_event(corrected)
+        except EventValidationError as exc:
+            validation_errors.extend(exc.errors)
+    return {
+        "letter": letter,
+        "original_event": base,
+        "corrected_overlay": corrected,
+        "event": event,
+        "validation_errors": validation_errors,
+        "event_id_error_kind": event_id_error_kind,
+    }
+
+
 def replay_dead_letter(log_dir: str | Path, db_path: str | Path,
                        record_id: int,
                        corrections: dict[str, Any] | None = None,
@@ -1145,37 +1271,13 @@ def replay_dead_letter(log_dir: str | Path, db_path: str | Path,
     broker = FileLogBroker(log_dir)
     store = SqliteStore(db_path)
     try:
-        letter = store.get_dead_letter(record_id)
-        if letter is None:
-            raise ValueError(f"no dead letter recorded with id {record_id}")
-        records = broker.read(letter.topic, letter.partition,
-                              letter.offset, max_records=1)
-        if not records:
-            raise ValueError(
-                f"original record for dead letter #{record_id} is not in "
-                f"the broker log ({letter.topic} partition {letter.partition} "
-                f"offset {letter.offset}); check --log-dir")
-        original = records[0].value
-        if letter.event_id and str(original.get("event_id") or "") != letter.event_id:
-            raise ValueError(
-                f"broker record at dead letter #{record_id}'s coordinates "
-                f"carries event_id {str(original.get('event_id') or '')!r}, "
-                f"not the recorded {letter.event_id!r}; refusing to replay")
-        base = dict(original) if isinstance(original, dict) else {}
-        corrected = dict(base)
-        corrected.update(corrections or {})
-        new_event_id = str(corrected.get("event_id") or "").strip()
-        if letter.event_id:
-            if new_event_id != letter.event_id:
-                raise ValueError(
-                    "corrections must not change event_id "
-                    f"({letter.event_id!r} -> {new_event_id!r}); the event id "
-                    "is the dedupe key")
-        elif not new_event_id:
-            raise EventValidationError(
-                ["event_id is required (the original record carried none; "
-                 "supply it in the corrections)"])
-        event = parse_event(corrected)
+        prepared = _prepare_replay(broker, store, record_id, corrections)
+        letter = prepared["letter"]
+        if prepared["event_id_error_kind"] == "changed":
+            raise ValueError(prepared["validation_errors"][0])
+        if prepared["validation_errors"]:
+            raise EventValidationError(prepared["validation_errors"])
+        event = prepared["event"]
         replay_group = group or letter.group
         partition, offset = EventProducer(broker, topic=letter.topic).publish(event)
         replay = DeadLetterReplay(
@@ -1192,3 +1294,161 @@ def replay_dead_letter(log_dir: str | Path, db_path: str | Path,
         return replay
     finally:
         store.close()
+
+
+def replay_oldest_dead_letter(log_dir: str | Path, db_path: str | Path,
+                              group: str,
+                              corrections: dict[str, Any] | None = None
+                              ) -> DeadLetterReplay:
+    """Re-publish a group's oldest unreplayed dead letter (M20).
+
+    The operator's age-order shortcut on top of
+    :func:`replay_dead_letter`: it finds the group's oldest recorded
+    dead letter with no replay for its own group yet (see
+    ``SqliteStore.oldest_unreplayed_dead_letter``) and replays
+    exactly that one, with the same validation, event-id, and
+    recording rules as :func:`replay_dead_letter` — the corrected
+    event is published through the normal consumer path, so its
+    outcome is decided by the next ``stream-consume`` run.
+
+    Which letter counts as the oldest is a deliberate choice, not
+    an oversight: a letter whose latest replay is still pending
+    already has a replay in flight, and replaying it again would
+    only publish a duplicate the consumer dedupes by event id, so
+    it is skipped; a letter whose replay was dead-lettered again
+    is superseded by the new dead letter that failure produced,
+    so that new row is the candidate instead. This is narrower
+    than M19's "unresolved" (``not_replayed`` or ``pending``):
+    the M19 age gauge answers how long the oldest *unfixed*
+    poison event has waited, while this answers which letter
+    still *needs a replay action*. A group with no unreplayed
+    letter raises :class:`ValueError` and records nothing; a
+    payload that still fails validation raises
+    :class:`EventValidationError` the same way
+    :func:`replay_dead_letter` does, and the letter stays
+    replayable.
+    """
+    from .sqlite_store import SqliteStore
+    store = SqliteStore(db_path)
+    try:
+        letter = store.oldest_unreplayed_dead_letter(group)
+    finally:
+        store.close()
+    if letter is None:
+        raise ValueError(
+            f"no unreplayed dead letter recorded for group {group!r}")
+    return replay_dead_letter(log_dir, db_path, letter.record_id,
+                              corrections=corrections, group=group)
+
+
+def preview_oldest_dead_letter_replay(
+        log_dir: str | Path, db_path: str | Path, group: str,
+        corrections: dict[str, Any] | None = None) -> ReplayPreview:
+    """Preview a group's oldest-first replay without doing it (M21).
+
+    The dry run for :func:`replay_oldest_dead_letter`: it selects
+    the same letter (the group's oldest recorded dead letter
+    with no replay for its own group yet), reads the original
+    record back from the broker, applies the same corrections,
+    and runs the same validation — then stops. Nothing is
+    published to the broker and nothing is recorded in the
+    store, so the letter stays the replay-oldest candidate and
+    a following real replay acts on exactly the letter the
+    preview showed.
+
+    A payload that still fails validation is reported in the
+    preview (``valid`` false, ``validation_errors`` naming the
+    problems) rather than raised, so an operator can see the
+    attempted fix and why it would fail before anything goes on
+    the broker. The structural failures a replay cannot proceed
+    past still raise :class:`ValueError`: no unreplayed letter
+    for the group, the original record missing from the broker
+    log, or a broker record at the letter's coordinates carrying
+    a different event id.
+    """
+    from .sqlite_store import SqliteStore
+    if corrections is not None and not isinstance(corrections, dict):
+        raise ValueError("corrections must be a JSON object (dict) or omitted")
+    broker = FileLogBroker(log_dir)
+    store = SqliteStore(db_path)
+    try:
+        letter = store.oldest_unreplayed_dead_letter(group)
+        if letter is None:
+            raise ValueError(
+                f"no unreplayed dead letter recorded for group {group!r}")
+        prepared = _prepare_replay(broker, store, letter.record_id,
+                                   corrections)
+    finally:
+        store.close()
+    return _build_preview(letter, prepared, group)
+
+
+def _build_preview(letter, prepared: dict[str, Any],
+                   group: str) -> ReplayPreview:
+    """Assemble a :class:`ReplayPreview` from a prepared replay.
+
+    Shared by the M21 oldest-first preview and the M22 by-id
+    preview so the two report identical fields for the same
+    letter and corrections. ``group`` is the group a real
+    replay would record under.
+    """
+    event = prepared["event"]
+    corrected_event = (event.to_dict() if event is not None
+                       else dict(prepared["corrected_overlay"]))
+    return ReplayPreview(
+        dead_letter_id=letter.record_id,
+        group=group,
+        event_id=letter.event_id or str(
+            corrected_event.get("event_id") or "").strip(),
+        topic=letter.topic,
+        partition=letter.partition,
+        offset=letter.offset,
+        errors=list(letter.errors),
+        recorded_at=letter.recorded_at,
+        original_event=dict(prepared["original_event"]),
+        corrected_event=corrected_event,
+        valid=event is not None and not prepared["validation_errors"],
+        validation_errors=list(prepared["validation_errors"]),
+    )
+
+
+def preview_dead_letter_replay(
+        log_dir: str | Path, db_path: str | Path, record_id: int,
+        corrections: dict[str, Any] | None = None,
+        group: str | None = None) -> ReplayPreview:
+    """Preview a replay by dead-letter id without doing it (M22).
+
+    The dry run for :func:`replay_dead_letter`, extending the
+    M21 oldest-first preview to an explicit record id: any
+    recorded letter can be checked before replay, not only the
+    group's oldest. It reads the same original record back from
+    the broker, applies the same corrections, and runs the same
+    validation through the shared :func:`_prepare_replay` path,
+    then stops — nothing is published to the broker and nothing
+    is recorded in the store, so the letter stays replayable
+    and a following real replay publishes exactly the payload
+    a valid preview showed. ``group`` mirrors
+    :func:`replay_dead_letter`: the preview's ``group`` is the
+    group a real replay would record under (the letter's own
+    group unless overridden).
+
+    A payload that still fails validation is reported in the
+    preview (``valid`` false, ``validation_errors`` naming the
+    problems) rather than raised, including a correction that
+    tries to change the event id. The structural failures a
+    replay cannot proceed past still raise :class:`ValueError`:
+    no dead letter with that id, the original record missing
+    from the broker log, or a broker record at the letter's
+    coordinates carrying a different event id.
+    """
+    from .sqlite_store import SqliteStore
+    if corrections is not None and not isinstance(corrections, dict):
+        raise ValueError("corrections must be a JSON object (dict) or omitted")
+    broker = FileLogBroker(log_dir)
+    store = SqliteStore(db_path)
+    try:
+        prepared = _prepare_replay(broker, store, record_id, corrections)
+    finally:
+        store.close()
+    letter = prepared["letter"]
+    return _build_preview(letter, prepared, group or letter.group)

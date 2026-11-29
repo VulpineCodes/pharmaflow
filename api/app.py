@@ -104,6 +104,88 @@ def create_app(db_path: str | Path | None = None,
     outcomes embedded; an empty outcomes list means the replay has
     not been consumed yet (pending). ``/metrics`` additionally
     renders per-group, per-outcome totals.
+
+    M15 replay status on the listing: every replay response now
+    carries an ``outcome`` field — the latest outcome for the
+    replay's own group (``applied`` / ``duplicate`` /
+    ``dead_lettered``), or ``"pending"`` when no outcome row exists
+    yet — so ``GET /dead-letter-replays`` answers the whole queue
+    in one call. The listing additionally accepts ``?outcome=`` to
+    filter to one status (``pending`` included).
+
+    M16 replay status on the dead-letter listing: every dead-letter
+    response now carries ``replay_status`` — ``"replayed"`` when a
+    replay exists for the dead letter's own group, ``"not_replayed"``
+    otherwise — plus ``latest_replay_id`` (the newest replay's row
+    id, or null), so ``GET /dead-letters`` answers the whole queue
+    without a second call per letter. ``?replay_status=`` filters
+    to one status; an unknown status is a 422.
+
+    M17 replay outcome on the dead-letter listing: every
+    dead-letter response now also carries ``replay_outcome`` — the
+    latest replay's latest outcome for its own group
+    (``"not_replayed"`` / ``"pending"`` / ``"applied"`` /
+    ``"duplicate"`` / ``"dead_lettered"``) — so the listing says
+    whether each letter's fix worked. ``?replay_outcome=`` filters
+    to one outcome and composes with ``?replay_status=``.
+
+    M18 dead-letter queue summary: ``GET /dead-letter-summary``
+    returns one row per consumer group with the count of recorded
+    dead letters in each replay-outcome bucket (``total`` plus
+    ``not_replayed`` / ``pending`` / ``applied`` / ``duplicate`` /
+    ``dead_lettered``), derived at read time from the same tables
+    as the M17 listing so the two can never disagree; ``?group=``
+    restricts to one group. ``/metrics`` additionally renders the
+    same counts as ``pharmaflow_dead_letters_by_outcome_total``
+    gauges, zeros included.
+
+    M19 queue aging: each summary row also carries
+    ``oldest_unresolved_at`` and
+    ``oldest_unresolved_age_seconds`` — the recorded time and
+    age of the group's oldest letter still awaiting a fix
+    (``not_replayed`` or ``pending``), null when the group has
+    none — and ``/metrics`` renders the age as a
+    ``pharmaflow_dead_letter_oldest_unresolved_age_seconds``
+    gauge per group with an unresolved letter.
+
+    M20 oldest-first replay: ``POST /dead-letters/replay-oldest``
+    re-publishes a group's oldest dead letter that has no replay
+    for its own group yet, without the caller knowing its record
+    id (body ``{"group": "...", "corrections": {...}}``; the
+    group is required). A letter whose latest replay is still
+    pending already has a replay in flight and is skipped, and a
+    letter whose replay was dead-lettered again is superseded by
+    the new dead letter that failure produced — so the endpoint
+    always acts on a letter that still needs a replay. Returns
+    the recorded replay (201, ``outcome`` always ``"pending"``);
+    404 when the group has no unreplayed letter, 422 when the
+    corrected payload still fails validation or the group is
+    missing, 400 for a replay that cannot proceed, 503 when no
+    broker log directory is configured.
+
+    M21 oldest-first replay preview: ``POST
+    /dead-letters/replay-oldest/preview`` is the dry run for the
+    M20 endpoint — same body, same letter selection, same
+    validation, but nothing is published and nothing is
+    recorded. It returns the letter replay-oldest would act on,
+    the original payload, the corrected payload, and whether
+    that payload would pass validation (``valid`` plus
+    ``validation_errors``), so a fix can be checked before it
+    goes on the broker. A still-invalid payload is a 200
+    preview with ``valid`` false, not an error; 404/422/400/503
+    keep the M20 meanings.
+
+    M22 replay preview by record id: ``POST
+    /dead-letters/{record_id}/replay/preview`` is the dry run
+    for the M13 by-id replay — same body, same original record,
+    same validation, but nothing is published and nothing is
+    recorded, so any recorded letter can be checked before
+    replay, not only the group's oldest. Returns the same
+    preview shape as M21; a still-invalid payload is a 200
+    preview with ``valid`` false, not an error; 404 for an
+    unknown dead-letter id, 422 when the corrections are not a
+    JSON object, 400 for a preview that cannot proceed, 503
+    when no broker log directory is configured.
     """
     path = Path(db_path or os.environ.get("PHARMAFLOW_DB") or "pharmaflow.db")
     store = SqliteStore(path)
@@ -113,7 +195,7 @@ def create_app(db_path: str | Path | None = None,
         stream_groups = [g.strip() for g in env_groups.split(",") if g.strip()]
     app_state_stream = (Path(stream_dir), list(stream_groups)) if stream_dir else None
 
-    app = FastAPI(title="PharmaFlow API", version="0.9.0")
+    app = FastAPI(title="PharmaFlow API", version="0.17.0")
     app.state.store = store
     app.state.db_path = str(path)
 
@@ -280,26 +362,94 @@ def create_app(db_path: str | Path | None = None,
             "recorded_at": record.recorded_at,
         }
 
+    def _dead_letter_response(record, replay=None, outcome=None):
+        """Serialise a StoredDeadLetter for the dead-letter endpoints.
+
+        M16: ``replay`` is the letter's latest replay for its own
+        group (from ``store.latest_replays_for_dead_letters``), or
+        ``None`` when it has not been replayed. ``replay_status``
+        is ``"replayed"`` / ``"not_replayed"`` and
+        ``latest_replay_id`` is the newest replay's row id (or
+        null).
+
+        M17: ``outcome`` is that latest replay's latest outcome
+        for its own group (from
+        ``store.latest_replay_outcomes_for_dead_letters``), or
+        ``None`` when the replay has not been consumed yet.
+        ``replay_outcome`` is ``"not_replayed"`` (no replay),
+        ``"pending"`` (replayed, not consumed yet), or the
+        outcome itself — ``"applied"`` / ``"duplicate"`` /
+        ``"dead_lettered"`` — so one call tells the operator
+        whether the fix worked.
+        """
+        if replay is None:
+            replay_outcome = "not_replayed"
+        elif outcome is None:
+            replay_outcome = "pending"
+        else:
+            replay_outcome = outcome.outcome
+        return {
+            "record_id": record.record_id, "group": record.group,
+            "event_id": record.event_id, "errors": record.errors,
+            "topic": record.topic, "partition": record.partition,
+            "offset": record.offset, "recorded_at": record.recorded_at,
+            "replay_status": "replayed" if replay is not None else "not_replayed",
+            "latest_replay_id": replay.replay_id if replay is not None else None,
+            "replay_outcome": replay_outcome,
+        }
+
     @app.get("/dead-letters")
     def dead_letters(group: str | None = Query(default=None),
+                     replay_status: str | None = Query(default=None),
+                     replay_outcome: str | None = Query(default=None),
                      limit: int = Query(default=20, ge=1, le=100)):
-        """Recorded dead letters, newest first (M12).
+        """Recorded dead letters, newest first (M12, M16, M17).
 
         One row per poison event a *completed* ``stream-consume`` run
         dead-lettered: the consumer group, the event id (possibly
         empty for a malformed record), the validation errors, and the
         source topic/partition/offset where the poison record sits in
         the broker log. A run interrupted mid-consume records nothing.
+
+        M16: each row carries ``replay_status`` (``"replayed"`` /
+        ``"not_replayed"`` for the letter's own group) and
+        ``latest_replay_id`` (null when not replayed), so one call
+        answers the whole queue. ``?replay_status=`` filters to one
+        status; an unknown status is a 422.
+
+        M17: each row also carries ``replay_outcome`` — the latest
+        replay's latest outcome for its own group
+        (``"not_replayed"`` / ``"pending"`` / ``"applied"`` /
+        ``"duplicate"`` / ``"dead_lettered"``) — so one call also
+        says whether the fix worked. ``?replay_outcome=`` filters
+        to one outcome; an unknown value is a 422.
         """
-        return [
-            {
-                "record_id": r.record_id, "group": r.group,
-                "event_id": r.event_id, "errors": r.errors,
-                "topic": r.topic, "partition": r.partition,
-                "offset": r.offset, "recorded_at": r.recorded_at,
-            }
-            for r in store.list_dead_letters(group=group, limit=limit)
+        from fastapi import HTTPException
+
+        if replay_status is not None and replay_status not in (
+                "replayed", "not_replayed"):
+            raise HTTPException(
+                status_code=422,
+                detail="replay_status must be one of replayed / not_replayed")
+        if replay_outcome is not None and replay_outcome not in (
+                "not_replayed", "pending", "applied", "duplicate",
+                "dead_lettered"):
+            raise HTTPException(
+                status_code=422,
+                detail="replay_outcome must be one of not_replayed / "
+                       "pending / applied / duplicate / dead_lettered")
+        letters = store.list_dead_letters(group=group, limit=limit)
+        pairs = store.latest_replay_outcomes_for_dead_letters(letters)
+        rows = [
+            _dead_letter_response(r, replay=pairs.get(r.record_id, (None, None))[0],
+                                  outcome=pairs.get(r.record_id, (None, None))[1])
+            for r in letters
         ]
+        if replay_status is not None:
+            rows = [row for row in rows if row["replay_status"] == replay_status]
+        if replay_outcome is not None:
+            rows = [row for row in rows if row["replay_outcome"] == replay_outcome]
+        return rows
 
     @app.get("/dead-letters/latest")
     def dead_letters_latest(group: str | None = Query(default=None)):
@@ -310,15 +460,54 @@ def create_app(db_path: str | Path | None = None,
         if record is None:
             raise HTTPException(status_code=404,
                                 detail="no dead letters recorded")
-        return {
-            "record_id": record.record_id, "group": record.group,
-            "event_id": record.event_id, "errors": record.errors,
-            "topic": record.topic, "partition": record.partition,
-            "offset": record.offset, "recorded_at": record.recorded_at,
-        }
+        pairs = store.latest_replay_outcomes_for_dead_letters([record])
+        replay, outcome = pairs.get(record.record_id, (None, None))
+        return _dead_letter_response(record, replay=replay, outcome=outcome)
 
-    def _replay_response(replay):
-        """Serialise a DeadLetterReplay for the replay endpoints."""
+    @app.get("/dead-letter-summary")
+    def dead_letter_summary(group: str | None = Query(default=None)):
+        """Dead-letter queue counts per consumer group, by replay outcome (M18).
+
+        One row per group that has recorded dead letters:
+        ``total`` plus the count in each replay-outcome bucket
+        (``not_replayed`` / ``pending`` / ``applied`` /
+        ``duplicate`` / ``dead_lettered``) — the aggregate view
+        the per-letter listing cannot give ("how many letters are
+        still awaiting a fix, per group"). The counts are derived
+        at read time from the same tables as the M17 listing, so
+        the summary and the listing can never disagree; zeros are
+        included, so a group with nothing pending reads as zeros,
+        not as a missing row. ``?group=`` restricts to one group;
+        an unknown group (or an empty store) returns ``[]``.
+
+        M19 — queue aging: each row also carries
+        ``oldest_unresolved_at`` (the ``recorded_at`` of the
+        group's oldest letter still awaiting a fix —
+        ``not_replayed`` or ``pending`` — or null when the group
+        has none) and ``oldest_unresolved_age_seconds`` (whole
+        seconds from that timestamp to now, or null with it), so
+        an operator can see how long the oldest unfixed poison
+        event has been waiting. A ``dead_lettered`` letter does
+        not count as unresolved: its replay failed again, and
+        the new dead letter that failure produced is the
+        unresolved one.
+        """
+        summary = store.dead_letter_queue_summary(group=group)
+        return [
+            {"group": g, **summary[g]}
+            for g in sorted(summary)
+        ]
+
+    def _replay_response(replay, outcome=None):
+        """Serialise a DeadLetterReplay for the replay endpoints.
+
+        M15: ``outcome`` is the replay's latest outcome for its own
+        group (``applied`` / ``duplicate`` / ``dead_lettered``), or
+        ``"pending"`` when no outcome row exists yet — the replay
+        has not been consumed. Callers pass the outcome from
+        ``store.latest_outcomes_for_replays``; a fresh replay (the
+        POST response) is always pending.
+        """
         return {
             "replay_id": replay.replay_id,
             "dead_letter_id": replay.dead_letter_id,
@@ -327,6 +516,7 @@ def create_app(db_path: str | Path | None = None,
             "offset": replay.offset,
             "corrected_event": replay.corrected_event,
             "replayed_at": replay.replayed_at,
+            "outcome": outcome.outcome if outcome is not None else "pending",
         }
 
     @app.post("/dead-letters/{record_id}/replay", status_code=201)
@@ -376,11 +566,180 @@ def create_app(db_path: str | Path | None = None,
             raise HTTPException(status_code=400, detail=msg) from exc
         return _replay_response(replay)
 
+    @app.post("/dead-letters/{record_id}/replay/preview")
+    def dead_letter_replay_preview(record_id: int,
+                                   payload: dict | None = None):
+        """Preview a replay by id, publishing nothing (M22).
+
+        Body: ``{"corrections": {...}}`` — the same body as
+        ``POST /dead-letters/{record_id}/replay``. The original
+        record read back, the corrections applied, and the
+        validation run are exactly the M13 ones; the difference
+        is that nothing is published to the broker and nothing
+        is recorded, so the letter stays replayable. Returns
+        the preview: the dead letter (id, source coordinates,
+        the errors that dead-lettered it), the original payload,
+        the corrected payload, and ``valid`` plus
+        ``validation_errors``. When ``valid`` is true the
+        corrected payload is exactly what a real replay would
+        publish; when false it is the attempted overlay and the
+        errors say why it would fail — a still-invalid payload
+        is a 200 preview, not an error. 404 for an unknown
+        dead-letter id, 422 when the corrections are not a JSON
+        object, 400 for a preview that cannot proceed (e.g. the
+        original record missing from the broker log), 503 when
+        no broker log directory is configured
+        (``PHARMAFLOW_STREAM_LOG_DIR``).
+        """
+        from fastapi import HTTPException
+
+        from pharmaflow.streaming import preview_dead_letter_replay
+
+        if app_state_stream is None:
+            raise HTTPException(
+                status_code=503,
+                detail="dead-letter replay requires a broker log directory "
+                       "(set PHARMAFLOW_STREAM_LOG_DIR)")
+        log_dir, _groups = app_state_stream
+        body = payload or {}
+        corrections = body.get("corrections")
+        if corrections is not None and not isinstance(corrections, dict):
+            raise HTTPException(status_code=422,
+                                detail="corrections must be a JSON object")
+        try:
+            preview = preview_dead_letter_replay(
+                log_dir, path, record_id,
+                corrections=corrections,
+                group=body.get("group"),
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("no dead letter recorded"):
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        return preview.to_dict()
+
+    @app.post("/dead-letters/replay-oldest", status_code=201)
+    def dead_letter_replay_oldest(payload: dict | None = None):
+        """Re-publish a group's oldest unreplayed dead letter (M20).
+
+        Body: ``{"group": "...", "corrections": {...}}`` — the
+        group is required; corrections are field overrides applied
+        on top of the original payload (empty/omitted re-publishes
+        the original unchanged). The letter chosen is the group's
+        oldest recorded dead letter with no replay for its own
+        group yet; a letter whose latest replay is still pending
+        already has a replay in flight and is skipped, and a
+        letter whose replay was dead-lettered again is superseded
+        by the new dead letter that failure produced. Returns the
+        recorded replay, including the dead letter it fixed and
+        the broker coordinates of the re-published record.
+        404 when the group has no unreplayed letter, 422 when the
+        group is missing, the corrections are not a JSON object,
+        or the corrected payload still fails validation, 400 for
+        a replay that cannot proceed (e.g. a correction changing
+        the event id, or the original record missing from the
+        broker log), 503 when no broker log directory is
+        configured (``PHARMAFLOW_STREAM_LOG_DIR``).
+        """
+        from fastapi import HTTPException
+
+        from pharmaflow.streaming import (
+            EventValidationError,
+            replay_oldest_dead_letter,
+        )
+
+        if app_state_stream is None:
+            raise HTTPException(
+                status_code=503,
+                detail="dead-letter replay requires a broker log directory "
+                       "(set PHARMAFLOW_STREAM_LOG_DIR)")
+        log_dir, _groups = app_state_stream
+        body = payload or {}
+        group = body.get("group")
+        if not isinstance(group, str) or not group.strip():
+            raise HTTPException(status_code=422,
+                                detail="group is required")
+        corrections = body.get("corrections")
+        if corrections is not None and not isinstance(corrections, dict):
+            raise HTTPException(status_code=422,
+                                detail="corrections must be a JSON object")
+        try:
+            replay = replay_oldest_dead_letter(
+                log_dir, path, group.strip(),
+                corrections=corrections,
+            )
+        except EventValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("no unreplayed dead letter"):
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        return _replay_response(replay)
+
+    @app.post("/dead-letters/replay-oldest/preview")
+    def dead_letter_replay_oldest_preview(payload: dict | None = None):
+        """Preview a group's oldest-first replay, publishing nothing (M21).
+
+        Body: ``{"group": "...", "corrections": {...}}`` — the
+        same body as ``POST /dead-letters/replay-oldest``. The
+        letter selected, the original record read back, the
+        corrections applied, and the validation run are exactly
+        the M20 ones; the difference is that nothing is published
+        to the broker and nothing is recorded, so the letter
+        stays the replay-oldest candidate. Returns the preview:
+        the dead letter (id, source coordinates, the errors that
+        dead-lettered it), the original payload, the corrected
+        payload, and ``valid`` plus ``validation_errors``. When
+        ``valid`` is true the corrected payload is exactly what
+        a real replay would publish; when false it is the
+        attempted overlay and the errors say why it would fail —
+        a still-invalid payload is a 200 preview, not an error.
+        404 when the group has no unreplayed letter, 422 when
+        the group is missing or the corrections are not a JSON
+        object, 400 for a preview that cannot proceed (e.g. the
+        original record missing from the broker log), 503 when
+        no broker log directory is configured
+        (``PHARMAFLOW_STREAM_LOG_DIR``).
+        """
+        from fastapi import HTTPException
+
+        from pharmaflow.streaming import preview_oldest_dead_letter_replay
+
+        if app_state_stream is None:
+            raise HTTPException(
+                status_code=503,
+                detail="dead-letter replay requires a broker log directory "
+                       "(set PHARMAFLOW_STREAM_LOG_DIR)")
+        log_dir, _groups = app_state_stream
+        body = payload or {}
+        group = body.get("group")
+        if not isinstance(group, str) or not group.strip():
+            raise HTTPException(status_code=422,
+                                detail="group is required")
+        corrections = body.get("corrections")
+        if corrections is not None and not isinstance(corrections, dict):
+            raise HTTPException(status_code=422,
+                                detail="corrections must be a JSON object")
+        try:
+            preview = preview_oldest_dead_letter_replay(
+                log_dir, path, group.strip(),
+                corrections=corrections,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("no unreplayed dead letter"):
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        return preview.to_dict()
+
     @app.get("/dead-letter-replays")
     def dead_letter_replays(dead_letter_id: int | None = Query(default=None),
                             group: str | None = Query(default=None),
+                            outcome: str | None = Query(default=None),
                             limit: int = Query(default=20, ge=1, le=100)):
-        """Recorded dead-letter replays, newest first (M13).
+        """Recorded dead-letter replays, newest first (M13, M15).
 
         One row per corrected re-publish: which dead letter it fixed,
         the group, the (unchanged) event id, the corrected payload as
@@ -388,12 +747,32 @@ def create_app(db_path: str | Path | None = None,
         record. Replaying the same dead letter twice appends two
         rows; the consumer's event-id dedupe is what makes the
         second copy a no-op.
+
+        M15: each row carries ``outcome`` — the latest outcome for
+        the replay's own group (``applied`` / ``duplicate`` /
+        ``dead_lettered``), or ``"pending"`` when the replay has not
+        been consumed yet — so one call answers the whole queue.
+        ``?outcome=`` filters to one status (``pending`` included);
+        an unknown status is a 422.
         """
-        return [
-            _replay_response(r)
-            for r in store.list_dead_letter_replays(
-                dead_letter_id=dead_letter_id, group=group, limit=limit)
+        from fastapi import HTTPException
+
+        if outcome is not None and outcome not in (
+                "pending", "applied", "duplicate", "dead_lettered"):
+            raise HTTPException(
+                status_code=422,
+                detail="outcome must be one of pending / applied / "
+                       "duplicate / dead_lettered")
+        replays = store.list_dead_letter_replays(
+            dead_letter_id=dead_letter_id, group=group, limit=limit)
+        statuses = store.latest_outcomes_for_replays(replays)
+        rows = [
+            _replay_response(r, outcome=statuses.get(r.replay_id))
+            for r in replays
         ]
+        if outcome is not None:
+            rows = [row for row in rows if row["outcome"] == outcome]
+        return rows
 
     @app.get("/dead-letter-replays/latest")
     def dead_letter_replays_latest(dead_letter_id: int | None = Query(default=None),
@@ -406,7 +785,8 @@ def create_app(db_path: str | Path | None = None,
         if record is None:
             raise HTTPException(status_code=404,
                                 detail="no dead-letter replays recorded")
-        return _replay_response(record)
+        statuses = store.latest_outcomes_for_replays([record])
+        return _replay_response(record, outcome=statuses.get(record.replay_id))
 
     def _outcome_response(outcome):
         """Serialise a StoredReplayOutcome for the outcome endpoints."""
@@ -429,10 +809,12 @@ def create_app(db_path: str | Path | None = None,
         ``outcomes`` is empty while the replay has not been consumed
         yet (pending) — a replay's outcome is recorded by the next
         completed ``stream-consume`` run for its group, not at
-        replay time. A ``dead_lettered`` outcome carries the new
-        dead-letter row id, so the chain dead letter -> replay ->
-        outcome -> new dead letter is traversable from this one
-        response.
+        replay time. M15: the ``outcome`` field carries the same
+        status as a scalar (``"pending"`` while the list is empty),
+        so callers need not inspect the list. A ``dead_lettered``
+        outcome carries the new dead-letter row id, so the chain
+        dead letter -> replay -> outcome -> new dead letter is
+        traversable from this one response.
         """
         from fastapi import HTTPException
 
@@ -441,7 +823,9 @@ def create_app(db_path: str | Path | None = None,
             raise HTTPException(
                 status_code=404,
                 detail=f"no dead-letter replay recorded with id {replay_id}")
-        body = _replay_response(record)
+        statuses = store.latest_outcomes_for_replays([record])
+        body = _replay_response(
+            record, outcome=statuses.get(record.replay_id))
         body["outcomes"] = [
             _outcome_response(o)
             for o in store.list_replay_outcomes(replay_id=replay_id)
@@ -559,6 +943,21 @@ def create_app(db_path: str | Path | None = None,
 
             text += render_replay_outcomes_prometheus(
                 store.replay_outcome_totals_by_group()
+            )
+        # M18: the queue summary counts recorded dead letters per
+        # group and replay outcome (not_replayed / pending /
+        # applied / duplicate / dead_lettered), derived at read
+        # time from the same tables as the listing — so the gauge
+        # and the listing agree. No recorded dead letters yet ->
+        # no queue-summary gauge. Zeros are rendered per group,
+        # so "nothing pending" is a fact, not missing data.
+        if store.count_dead_letters() > 0:
+            from pharmaflow.observability import (
+                render_dead_letter_queue_summary_prometheus,
+            )
+
+            text += render_dead_letter_queue_summary_prometheus(
+                store.dead_letter_queue_summary()
             )
         return text
 

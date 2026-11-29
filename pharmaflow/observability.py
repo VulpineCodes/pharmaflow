@@ -41,6 +41,15 @@ in production without adding a new dependency or a new store:
   with no outcome row has not been consumed yet, so it appears in
   neither count; "pending" is the absence of a row, not a gauge
   value.
+* **dead-letter queue summary** — per-group counts of recorded
+  dead letters by each letter's replay outcome (M18, derived at
+  read time from the ``dead_letters`` / ``dead_letter_replays`` /
+  ``dead_letter_replay_outcomes`` tables): ``not_replayed`` /
+  ``pending`` / ``applied`` / ``duplicate`` / ``dead_lettered``.
+  This is the aggregate view the per-letter listing (M17) could
+  not give: "how many letters are still awaiting a fix, per
+  group". Zeros are rendered, so an empty bucket is a fact, not
+  missing data.
 
 What this is NOT: a Prometheus server, a Grafana dashboard, or an
 alert rule. The ``/metrics`` endpoint (M5) serves the ingestion
@@ -293,6 +302,63 @@ def render_replay_outcomes_prometheus(
         for outcome in sorted(totals_by_group[group]):
             lines.append(
                 f"pharmaflow_dead_letter_replay_outcomes_total{{{_labels(group=group, outcome=outcome)}}} {totals_by_group[group][outcome]}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Dead-letter queue summary (M18)
+# ---------------------------------------------------------------------------
+
+def render_dead_letter_queue_summary_prometheus(
+    summary: dict[str, dict],
+) -> str:
+    """Render the dead-letter queue summary as Prometheus gauges.
+
+    ``summary`` maps a consumer group to its per-outcome counts,
+    as returned by ``SqliteStore.dead_letter_queue_summary``. One
+    ``pharmaflow_dead_letters_by_outcome_total`` gauge per (group,
+    outcome), all five outcomes per group *including zeros*: a
+    zero is the operator's answer ("nothing pending for this
+    group"), not missing data, so unlike the M14 outcome gauge
+    this one does not omit empty buckets. The counts are derived
+    at read time from the same tables as the M17 listing, so the
+    gauge and the listing can never disagree. An empty mapping
+    renders nothing, so an app with no recorded dead letters
+    serves no queue-summary gauge.
+
+    M19 — queue aging: one
+    ``pharmaflow_dead_letter_oldest_unresolved_age_seconds``
+    gauge per group that has a letter still awaiting a fix
+    (``not_replayed`` or ``pending``), the age in seconds of
+    that group's oldest such letter. A group with no
+    unresolved letter serves no age gauge — there is no oldest
+    letter to age — while its count gauges still render (with
+    ``not_replayed`` and ``pending`` at 0). The render reads
+    the aging fields with ``.get`` so a summary built without
+    them (M18 shape) still renders its counts.
+    """
+    if not summary:
+        return ""
+    outcomes = ("not_replayed", "pending", "applied", "duplicate",
+                "dead_lettered")
+    lines: list[str] = []
+    lines.append("# HELP pharmaflow_dead_letters_by_outcome_total Recorded dead letters per consumer group, by the replay outcome of each letter's latest replay (not_replayed / pending / applied / duplicate / dead_lettered).")
+    lines.append("# TYPE pharmaflow_dead_letters_by_outcome_total gauge")
+    for group in sorted(summary):
+        for outcome in outcomes:
+            lines.append(
+                f"pharmaflow_dead_letters_by_outcome_total{{{_labels(group=group, outcome=outcome)}}} {summary[group][outcome]}"
+            )
+    ages = {g: summary[g].get("oldest_unresolved_age_seconds")
+            for g in sorted(summary)
+            if summary[g].get("oldest_unresolved_age_seconds") is not None}
+    if ages:
+        lines.append("# HELP pharmaflow_dead_letter_oldest_unresolved_age_seconds Age in seconds of the oldest recorded dead letter still awaiting a fix (not_replayed or pending) per consumer group; absent for a group with no unresolved letter.")
+        lines.append("# TYPE pharmaflow_dead_letter_oldest_unresolved_age_seconds gauge")
+        for group, age in ages.items():
+            lines.append(
+                f"pharmaflow_dead_letter_oldest_unresolved_age_seconds{{{_labels(group=group)}}} {age}"
             )
     return "\n".join(lines) + "\n"
 

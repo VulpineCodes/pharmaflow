@@ -49,6 +49,28 @@ Behaviour matches the in-memory ``PharmaStore``:
   id when applicable — so an operator can close the loop on a
   replay without cross-referencing two histories by event id. A
   replay with no outcome row has not been consumed yet.
+* replay status (M15/M16/M17): ``latest_outcomes_for_replays`` attaches
+  each replay's latest outcome for its own group (or ``"pending"``),
+  ``latest_replays_for_dead_letters`` attaches each dead
+  letter's latest replay for its own group (or none), and
+  ``latest_replay_outcomes_for_dead_letters`` pairs each dead
+  letter with its latest replay and that replay's latest outcome
+  (or ``"not_replayed"`` / ``"pending"``) — all derived at read
+  time from the tables above, in one query per listing, so the
+  listings answer the whole queue without extra calls.
+* dead-letter queue summary (M18): ``dead_letter_queue_summary``
+  counts recorded dead letters per consumer group in each
+  replay-outcome bucket (``total`` plus ``not_replayed`` /
+  ``pending`` / ``applied`` / ``duplicate`` / ``dead_lettered``),
+  derived at read time from the tables above in a single query,
+  using the same classification as the M17 listing. M19 adds
+  queue aging to the same rows: the oldest letter still awaiting
+  a fix per group (``oldest_unresolved_at`` plus its age in
+  seconds), derived by a second aggregate query over the same
+  classification. M20 adds ``oldest_unreplayed_dead_letter``:
+  the group's oldest recorded dead letter with no replay for its
+  own group yet, so an operator can work the queue in age order
+  without looking up a record id first.
 
 Each mutation is committed immediately. That is deliberate: a process that
 dies mid-file has already durably recorded the rows it processed, and the
@@ -191,6 +213,21 @@ CREATE TABLE IF NOT EXISTS dead_letter_replay_outcomes (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _age_seconds(recorded_at: str, now) -> int:
+    """Whole seconds from an ISO ``recorded_at`` timestamp to ``now`` (M19).
+
+    Both sides are read as UTC (a naive timestamp or ``now`` is
+    assumed UTC, matching ``_now()``). A timestamp in the future
+    — clock skew, or a hand-built row — reads as 0, never negative.
+    """
+    ts = datetime.fromisoformat(recorded_at)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return max(0, int((now - ts).total_seconds()))
 
 
 @dataclass
@@ -781,6 +818,46 @@ class SqliteStore:
             ).fetchall()
         return [self._stored_dead_letter_from_row(r) for r in rows]
 
+    def oldest_unreplayed_dead_letter(
+            self, group: str) -> StoredDeadLetter | None:
+        """The group's oldest dead letter never replayed for it (M20).
+
+        "Never replayed" means no row in ``dead_letter_replays``
+        for this dead letter *and its own group* — the same
+        ``not_replayed`` classification the M17 listing uses, so
+        the letter this returns is the one the listing would show
+        as ``replay_outcome == "not_replayed"`` and the oldest of
+        those by ``recorded_at`` (row id breaks a tie, so two
+        letters recorded in the same instant still order
+        deterministically). A letter whose latest replay is still
+        pending is deliberately skipped: it already has a replay
+        in flight, and replaying it again would only publish a
+        duplicate the consumer dedupes by event id. A letter whose
+        replay was dead-lettered again is likewise skipped: its
+        replay failed, and the *new* dead letter that failure
+        produced is the unresolved one, so that new row is the
+        candidate instead. A replay recorded for a different group
+        never counts — the letter is still unreplayed for *this*
+        group. ``None`` when the group has no unreplayed letter
+        (no letters at all, or every letter already replayed for
+        it). One query; no schema change (still version 6).
+        """
+        row = self._conn.execute(
+            """
+            SELECT * FROM dead_letters dl
+            WHERE dl.group_name = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM dead_letter_replays r
+                  WHERE r.dead_letter_id = dl.id
+                    AND r.group_name = dl.group_name
+              )
+            ORDER BY dl.recorded_at ASC, dl.id ASC
+            LIMIT 1
+            """,
+            (group,),
+        ).fetchone()
+        return self._stored_dead_letter_from_row(row) if row else None
+
     def dead_letter_totals_by_group(self) -> dict[str, int]:
         """Recorded dead letters per consumer group, one GROUP BY query.
 
@@ -1066,6 +1143,104 @@ class SqliteStore:
         ).fetchall()
         return [self._stored_replay_outcome_from_row(r) for r in rows]
 
+    def latest_outcomes_for_replays(self, replays) -> dict:
+        """Latest outcome per replay, for each replay's own group (M15).
+
+        One query for a whole listing: outcomes for the given replay
+        ids, newest first; the first row matching a replay's own
+        (replay_id, group) pair wins. A replay with no outcome row
+        for its group maps to ``None`` — pending, not failed.
+        ``replays`` is duck-typed (``replay_id``/``group``) so callers
+        pass the listed ``StoredDeadLetterReplay`` rows directly.
+        Empty input returns ``{}`` without querying. An outcome
+        recorded for a *different* group never leaks into a replay's
+        status: only the replay's own group decides it (M14).
+        """
+        result: dict = {}
+        if not replays:
+            return result
+        wanted = {(int(r.replay_id), str(r.group)) for r in replays}
+        for replay_id, _group in wanted:
+            result[replay_id] = None
+        ids = sorted({replay_id for replay_id, _group in wanted})
+        placeholders = ", ".join("?" for _ in ids)
+        rows = self._conn.execute(
+            "SELECT * FROM dead_letter_replay_outcomes "
+            f"WHERE replay_id IN ({placeholders}) ORDER BY id DESC",
+            ids,
+        ).fetchall()
+        for row in rows:
+            outcome = self._stored_replay_outcome_from_row(row)
+            key = (outcome.replay_id, outcome.group)
+            if key in wanted and result[outcome.replay_id] is None:
+                result[outcome.replay_id] = outcome
+        return result
+
+    def latest_replays_for_dead_letters(self, dead_letters) -> dict:
+        """Latest replay per dead letter, for each letter's own group (M16).
+
+        One query for a whole listing: replays for the given dead
+        letter ids, newest first; the first row matching a dead
+        letter's own (dead_letter_id, group) pair wins. A dead letter
+        with no replay row for its group maps to ``None`` — not
+        replayed, not failed. ``dead_letters`` is duck-typed
+        (``record_id``/``group``) so callers pass the listed
+        ``StoredDeadLetter`` rows directly. Empty input returns ``{}``
+        without querying. A replay recorded for a *different* group
+        never leaks into a dead letter's status: only the letter's
+        own group decides it (the same scoping rule as M15 outcomes,
+        and the replay's default group is the dead letter's group,
+        M13). A dead letter replayed twice maps to the newer replay.
+        """
+        result: dict = {}
+        if not dead_letters:
+            return result
+        wanted = {(int(r.record_id), str(r.group)) for r in dead_letters}
+        for record_id, _group in wanted:
+            result[record_id] = None
+        ids = sorted({record_id for record_id, _group in wanted})
+        placeholders = ", ".join("?" for _ in ids)
+        rows = self._conn.execute(
+            "SELECT * FROM dead_letter_replays "
+            f"WHERE dead_letter_id IN ({placeholders}) ORDER BY id DESC",
+            ids,
+        ).fetchall()
+        for row in rows:
+            replay = self._stored_dead_letter_replay_from_row(row)
+            key = (replay.dead_letter_id, replay.group)
+            if key in wanted and result[replay.dead_letter_id] is None:
+                result[replay.dead_letter_id] = replay
+        return result
+
+    def latest_replay_outcomes_for_dead_letters(self, dead_letters) -> dict:
+        """Latest replay + its outcome per dead letter, own group only (M17).
+
+        Composes the two one-query lookups (M16 replays, then M15
+        outcomes for those replays) so one call answers whether
+        each dead letter's fix worked. Returns
+        ``{record_id: (replay_or_None, outcome_or_None)}``:
+        ``(None, None)`` when the letter has not been replayed for
+        its own group; ``(replay, None)`` when the latest replay has
+        no outcome row for its group yet (pending — not consumed);
+        ``(replay, outcome)`` otherwise, where ``outcome`` is the
+        latest replay's latest outcome for its group. A dead letter
+        replayed twice maps to the *newer* replay and *its*
+        outcome. ``dead_letters`` is duck-typed
+        (``record_id``/``group``) like the M16 lookup. Empty input
+        returns ``{}`` without querying. The same scoping rule as
+        M15/M16: only the letter's own group decides it.
+        """
+        result: dict = {}
+        if not dead_letters:
+            return result
+        replays = self.latest_replays_for_dead_letters(dead_letters)
+        outcomes = self.latest_outcomes_for_replays(
+            [r for r in replays.values() if r is not None])
+        for record_id, replay in replays.items():
+            outcome = outcomes.get(replay.replay_id) if replay is not None else None
+            result[record_id] = (replay, outcome)
+        return result
+
     def replay_outcome_totals_by_group(self) -> dict[str, dict[str, int]]:
         """Recorded replay outcomes per consumer group, per outcome.
 
@@ -1084,6 +1259,109 @@ class SqliteStore:
         for r in rows:
             totals.setdefault(r["group_name"], {})[r["outcome"]] = int(r["n"])
         return totals
+
+    def dead_letter_queue_summary(self, group: str | None = None,
+                                  now=None) -> dict[str, dict]:
+        """Dead-letter queue counts per consumer group, by replay outcome (M18).
+
+        One query over the M12/M13/M14 tables, so the counts never
+        drift from the listing: each recorded dead letter is
+        classified by the same rule the M17 listing uses — its
+        latest replay for its own group, and that replay's latest
+        outcome for its group — then counted per group. The five
+        buckets are ``not_replayed`` (no replay for the letter's
+        own group), ``pending`` (replayed, no outcome row yet —
+        not consumed), ``applied`` / ``duplicate`` /
+        ``dead_lettered`` (the latest outcome). Every group maps
+        to all five buckets plus ``total`` (zeros included, so a
+        group with nothing awaiting a fix reads as zeros, not as
+        a missing row).
+
+        M19 — queue aging: every group row also carries
+        ``oldest_unresolved_at`` (the ``recorded_at`` of the
+        oldest recorded dead letter still awaiting a fix —
+        ``not_replayed`` or ``pending`` — for that group, or
+        ``None`` when the group has none) and
+        ``oldest_unresolved_age_seconds`` (whole seconds from
+        that timestamp to ``now``, or ``None`` with it). A
+        ``dead_lettered`` letter does not count as unresolved:
+        its replay failed again, and the new dead letter that
+        failure produced is the unresolved one. ``now`` is an
+        aware ``datetime`` (default: the current UTC time; a
+        naive value is read as UTC) so tests can pin the clock;
+        a ``recorded_at`` in the future reads as age 0, never
+        negative. The aging is derived by a second aggregate
+        query over the same classification, so it agrees with
+        the counts and with the M17 listing by construction.
+        ``group`` restricts to one consumer group; an unknown
+        group returns ``{}``. Empty store -> ``{}``. No schema
+        change (still version 6): everything is derived at read
+        time from the tables M12–M14 already write.
+        """
+        outcomes = ("not_replayed", "pending", "applied", "duplicate",
+                    "dead_lettered")
+        classify = (
+            "COALESCE(o.outcome, "
+            "  CASE WHEN r.id IS NULL THEN 'not_replayed' ELSE 'pending' END)"
+        )
+        joins = (
+            "FROM dead_letters dl "
+            "LEFT JOIN dead_letter_replays r "
+            "  ON r.id = (SELECT MAX(id) FROM dead_letter_replays "
+            "             WHERE dead_letter_id = dl.id "
+            "               AND group_name = dl.group_name) "
+            "LEFT JOIN dead_letter_replay_outcomes o "
+            "  ON o.id = (SELECT MAX(id) FROM dead_letter_replay_outcomes "
+            "             WHERE replay_id = r.id "
+            "               AND group_name = dl.group_name) "
+        )
+        params: list = []
+        where = ""
+        if group is not None:
+            where = "WHERE dl.group_name = ?"
+            params.append(group)
+        rows = self._conn.execute(
+            "SELECT dl.group_name AS group_name, "
+            f"{classify} AS replay_outcome, COUNT(*) AS n "
+            f"{joins} "
+            f"{where} "
+            "GROUP BY dl.group_name, replay_outcome",
+            params,
+        ).fetchall()
+        summary: dict[str, dict] = {}
+        for r in rows:
+            counts = summary.setdefault(
+                r["group_name"],
+                {"total": 0, **{o: 0 for o in outcomes},
+                 "oldest_unresolved_at": None,
+                 "oldest_unresolved_age_seconds": None},
+            )
+            counts[r["replay_outcome"]] = int(r["n"])
+            counts["total"] += int(r["n"])
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        oldest_where = f"WHERE {classify} IN ('not_replayed', 'pending')"
+        oldest_params: list = []
+        if group is not None:
+            oldest_where += " AND dl.group_name = ?"
+            oldest_params.append(group)
+        oldest_rows = self._conn.execute(
+            "SELECT dl.group_name AS group_name, "
+            "MIN(dl.recorded_at) AS oldest_at "
+            f"{joins} "
+            f"{oldest_where} "
+            "GROUP BY dl.group_name",
+            oldest_params,
+        ).fetchall()
+        for r in oldest_rows:
+            counts = summary[r["group_name"]]
+            oldest_at = r["oldest_at"]
+            counts["oldest_unresolved_at"] = oldest_at
+            counts["oldest_unresolved_age_seconds"] = (
+                _age_seconds(oldest_at, now))
+        return summary
 
     @staticmethod
     def _stored_replay_outcome_from_row(r) -> StoredReplayOutcome:

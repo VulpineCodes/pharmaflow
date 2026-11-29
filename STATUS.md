@@ -1,6 +1,6 @@
 # PharmaFlow: Status
 
-_Last verified: 2026-11-02 (America/Chicago). All claims below were run locally._
+_Last verified: 2026-11-27 (America/New_York). All claims below were run locally._
 
 ## Audit re-verification (2026-10-28)
 
@@ -47,9 +47,9 @@ alone.
   before M9, version 2 from M9).
   Ingestion runs against `StoreProtocol`; the in-memory `PharmaStore`
   remains for unit tests and now implements the same interface.
-- Tests: **126 passed** as of M14 (`python -m pytest -q` in the local
-  venv, Python 3.12, pytest 9.1.1). That is 114 through M13 plus 12 M14
-  replay-outcome-linkage tests. See the M14 section below.
+- Tests: **214 passed** as of M22 (`python -m pytest -q` in the local
+  venv, Python 3.12, pytest 9.1.1). That is 202 through M21 plus 12 M22
+  replay-preview-by-id tests. See the M22 section below.
   Environment note: system pip is externally managed (PEP 668), so all
   M3 work ran in the gitignored `.venv/` (`python3 -m venv .venv`).
 - CLI (in-memory): `python -m pharmaflow ingest sample_data/inventory.csv sample_data/sales.csv sample_data/inventory_with_errors.csv --today 2026-10-22`
@@ -979,6 +979,850 @@ alone.
 - The Postgres store does not persist outcomes (its schema stays
   at version 1; the path is code-only and unverified in any case).
 
+## M15: outcome status on the replay listing (2026-11-11)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the status is derived at
+  read time from the M14 `dead_letter_replay_outcomes` table, so
+  no migration was needed and no existing row is altered.
+- Store API on `SqliteStore`: `latest_outcomes_for_replays(replays)`
+  returns `{replay_id: StoredReplayOutcome | None}` for a whole
+  listing in **one query** (`WHERE replay_id IN (...) ORDER BY id
+  DESC`, first row per (replay_id, group) wins), keyed to each
+  replay's own group. A replay with no outcome row for its group
+  maps to `None` (pending, not failed); an outcome recorded for a
+  different group never leaks into a replay's status; empty input
+  returns `{}` without querying.
+- API (version 0.10.0): every replay response now carries
+  `outcome` — the latest outcome for the replay's own group
+  (`applied` / `duplicate` / `dead_lettered`), or `"pending"`.
+  That covers `GET /dead-letter-replays`, `GET
+  /dead-letter-replays/latest`, `GET /dead-letter-replays/{id}`
+  (the scalar sits alongside the embedded `outcomes` list), and
+  the `POST /dead-letters/{id}/replay` response (always
+  `"pending"` — the replay has just been published). The listing
+  additionally accepts `?outcome=` to filter to one status
+  (`pending` included); an unknown status is a 422 naming the
+  allowed values. Filtering happens after enrichment, so it sees
+  the same statuses the rows carry.
+- CLI: `dead-letter-replays` prints `outcome=<status>` on every
+  human-readable line and includes `"outcome"` in `--json`
+  output (including `--latest`); new `--outcome` flag with
+  choices `pending` / `applied` / `duplicate` /
+  `dead_lettered` (an unknown value is rejected by argparse,
+  exit 2). A filter matching nothing prints the existing "No
+  dead-letter replays recorded." line.
+- Docs: `docs/OBSERVABILITY.md` updated (title, new M15 section);
+  README updated (endpoints, M15 section, test count — including
+  correcting a stale "101 tests" figure in the status table to the
+  current count).
+
+### Evidence: EXECUTED (`tests/test_m15.py`, 10 tests)
+
+- Store: empty input returns `{}`; a pending replay maps to
+  `None`; after the next consume the same lookup returns the
+  applied outcome with its consumption run id; double replay
+  gives applied + duplicate; a replay dead-lettered again gives
+  `dead_lettered` with `new_dead_letter_id` 2; an outcome recorded
+  by hand for another group does not leak (status stays `None`
+  until the replay's own group consumes, then `applied`).
+- API: POST replay returns `"outcome": "pending"`; the listing,
+  latest, and single endpoints all show `pending`, then `applied`
+  after the consume; the single endpoint's scalar agrees with its
+  embedded outcomes list; `?outcome=applied` / `pending` return
+  exactly the matching rows (newest first), `duplicate` /
+  `dead_lettered` return `[]` when none match, and an unknown
+  status is 422; a second app instance on the same DB serves the
+  same status.
+- CLI: human output carries `outcome=pending` then
+  `outcome=applied`; `--json` and `--latest --json` carry the
+  field; `--outcome applied` / `pending` return exactly the
+  matching rows; `--outcome duplicate` prints the no-rows line;
+  an unknown `--outcome` value exits 2.
+- Live check beyond the tests: real CLI produce (2 events) →
+  consume (applied 1, dlq 1) → `dead-letter-replay
+  --corrections '{"quantity_sold": 5}'` → listing shows
+  `outcome=pending` → consume (applied 1, `Recorded 1 replay
+  outcome(s)`) → listing `--json` shows `"outcome": "applied"`,
+  `--outcome pending` returns `[]`, `--outcome applied` returns
+  the row; a real uvicorn server served `/dead-letter-replays`
+  (`[(1, 'applied')]`), `?outcome=applied`, `/dead-letter-replays/latest`,
+  and `/dead-letter-replays/1` (scalar `applied`, 1 embedded
+  outcome), and `?outcome=nope` returned 422.
+- **Tests: 136 passed** (126 previous, all still green, plus 10
+  M15). No schema version change, so no version-constant updates
+  were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The status is derived at read time, so it is only as fresh as
+  the last completed consume run: a replay consumed by a run
+  still in progress (or crashed mid-run, M14) stays `pending`
+  until a completed run decides it.
+- The dead-letter listing (`GET /dead-letters`, `dead-letters`
+  CLI) now says whether a dead letter has been replayed — that is
+  the M16 section below. What it still does not say is whether
+  the replay *worked* (applied / duplicate / dead-lettered
+  again); that is the M17 candidate below.
+- The Postgres store does not persist outcomes (its schema stays
+  at version 1; the path is code-only and unverified in any case).
+
+## M16: replay status on the dead-letter listing (2026-11-13)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the status is derived at
+  read time from the M13 `dead_letter_replays` table, so no
+  migration was needed and no existing row is altered.
+- Store API on `SqliteStore`: `latest_replays_for_dead_letters(dead_letters)`
+  returns `{record_id: StoredDeadLetterReplay | None}` for a whole
+  listing in **one query** (`WHERE dead_letter_id IN (...) ORDER BY id
+  DESC`, first row per (dead_letter_id, group) wins), keyed to each
+  dead letter's own group. A dead letter with no replay row for its
+  group maps to `None` (not replayed, not failed); a replay recorded
+  for a different group never leaks into a dead letter's status;
+  empty input returns `{}` without querying. A dead letter replayed
+  twice maps to the newer replay.
+- API (version 0.11.0): every dead-letter response now carries
+  `replay_status` — `"replayed"` when a replay exists for the dead
+  letter's own group, `"not_replayed"` otherwise — plus
+  `latest_replay_id` (the newest replay's row id, or null). That
+  covers `GET /dead-letters` and `GET /dead-letters/latest`. The
+  listing additionally accepts `?replay_status=` to filter to one
+  status; an unknown status is a 422 naming the allowed values.
+  Filtering happens after enrichment, so it sees the same statuses
+  the rows carry.
+- CLI: `dead-letters` prints `replay=#N` (or `replay=none`) on every
+  human-readable line and includes `"replay_status"` and
+  `"latest_replay_id"` in `--json` output (including `--latest`);
+  new `--replay-status` flag with choices `replayed` /
+  `not_replayed` (an unknown value is rejected by argparse,
+  exit 2). A filter matching nothing prints the existing "No
+  dead letters recorded." line.
+- Docs: `docs/OBSERVABILITY.md` updated (title, new M16 section);
+  README updated (endpoints, M16 section, test count).
+
+### Evidence: EXECUTED (`tests/test_m16.py`, 9 tests)
+
+- Store: empty input returns `{}`; an unreplayed dead letter maps
+  to `None`; after a replay the same lookup returns the replay row
+  (replay 1, dead letter 1, group `reconciliation-v1`, event
+  `evt-poison-1`); double replay maps to the newer replay (id 2);
+  a replay recorded by hand for another group does not leak
+  (status stays `None` until the letter's own group replays it,
+  then the lookup returns that replay, id 2).
+- API: the listing and latest endpoint all show `not_replayed`
+  with `latest_replay_id` null, then `replayed` with id 1 after
+  the replay; `?replay_status=replayed` / `not_replayed` return
+  exactly the matching rows (newest first), and an unknown status
+  is 422; a second app instance on the same DB serves the same
+  status.
+- CLI: human output carries `replay=none` then `replay=#1`;
+  `--json` and `--latest --json` carry both fields;
+  `--replay-status replayed` / `not_replayed` return exactly the
+  matching rows; an unknown `--replay-status` value exits 2.
+- Live check beyond the tests: real CLI produce (4 sample events
+  + 1 poison sale) → consume (applied 4, dlq 1) → `dead-letters`
+  shows `replay=none` → `dead-letter-replay --corrections
+  '{"quantity_sold": 5}'` (replay #1, offset 5) → `dead-letters
+  --json` shows `"replay_status": "replayed"`,
+  `"latest_replay_id": 1`, `--replay-status not_replayed` returns
+  no rows; a real uvicorn server served `/dead-letters`
+  (`replay_status` replayed, id 1), `?replay_status=replayed`,
+  `/dead-letters/latest`, and `?replay_status=nope` returned 422.
+- **Tests: 145 passed** (136 previous, all still green, plus 9
+  M16). No schema version change, so no version-constant updates
+  were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The status is derived at read time, so it is only as fresh as
+  the recorded replay history: a replay recorded by hand in the
+  `dead_letter_replays` table (not through `replay_dead_letter`)
+  would still show, but replays are only recorded through that
+  path in practice.
+- The status says the dead letter *was* replayed, not whether the
+  replay worked. A letter whose replay was applied and one whose
+  replay was dead-lettered again both read `"replayed"` here;
+  the replay's outcome lives on the replay listing (M15).
+  **Superseded by M17 below:** the outcome is now carried on the
+  dead-letter listing as well.
+- The Postgres store does not persist replays or outcomes (its
+  schema stays at version 1; the path is code-only and
+  unverified in any case).
+
+## M17: replay outcome on the dead-letter listing (2026-11-16)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the outcome is derived at
+  read time from the M13 `dead_letter_replays` and M14
+  `dead_letter_replay_outcomes` tables, so no migration was needed
+  and no existing row is altered.
+- Store API on `SqliteStore`:
+  `latest_replay_outcomes_for_dead_letters(dead_letters)`
+  returns `{record_id: (replay_or_None, outcome_or_None)}` for a
+  whole listing, composing the two existing one-query lookups
+  (M16 replays, then M15 outcomes for those replays). A dead
+  letter with no replay for its group maps to `(None, None)`; a
+  replayed letter with no outcome row for its group maps to
+  `(replay, None)` (pending, not failed); otherwise the pair is
+  the latest replay and its latest outcome for the letter's own
+  group. A dead letter replayed twice maps to the newer replay
+  and its outcome; a replay recorded for a different group never
+  leaks into a dead letter's status; empty input returns `{}`
+  without querying.
+- API (version 0.12.0): every dead-letter response now carries
+  `replay_outcome` — `"not_replayed"` when no replay exists for
+  the letter's own group, `"pending"` when the latest replay has
+  no outcome row yet, or the latest replay's latest outcome
+  (`"applied"` / `"duplicate"` / `"dead_lettered"`). That covers
+  `GET /dead-letters` and `GET /dead-letters/latest`, alongside
+  the M16 `replay_status` and `latest_replay_id`. The listing
+  additionally accepts `?replay_outcome=` to filter to one
+  outcome (`not_replayed` and `pending` included); an unknown
+  value is a 422 naming the allowed values. The two filters
+  compose (`?replay_status=replayed` with
+  `?replay_outcome=pending` finds replays still awaiting a
+  consume run). Filtering happens after enrichment, so it sees
+  the same statuses the rows carry.
+- CLI: `dead-letters` prints `outcome=<status>` on every
+  human-readable line and includes `"replay_outcome"` in `--json`
+  output (including `--latest`); new `--replay-outcome` flag with
+  choices `not_replayed` / `pending` / `applied` / `duplicate` /
+  `dead_lettered` (an unknown value is rejected by argparse,
+  exit 2). It composes with the existing `--replay-status`
+  filter. A filter matching nothing prints the existing "No
+  dead letters recorded." line.
+- Docs: `docs/OBSERVABILITY.md` updated (title, new M17 section);
+  README updated (endpoints, M17 section, test count); the
+  `sqlite_store.py` module docstring now lists M17 with M15/M16.
+
+### Evidence: EXECUTED (`tests/test_m17.py`, 11 tests)
+
+- Store: empty input returns `{}`; an unreplayed dead letter
+  maps to `(None, None)`; a replayed-but-not-consumed letter maps
+  to `(replay 1, None)`; after the next consume the same lookup
+  returns `(replay 1, applied)` with its consumption run id;
+  double replay maps to the newer replay and its outcome
+  (replay 2, `duplicate`); a state-failure replay dead-lettered
+  again gives `dead_lettered` with `new_dead_letter_id` 2, while
+  the new dead letter itself maps to `(None, None)`; an outcome
+  recorded for another group does not leak (status stays
+  `(None, None)` until the letter's own group replays it, then
+  the pair is the own-group replay and, after the consume, its
+  `duplicate` outcome).
+- API: the listing and latest endpoint show `not_replayed`, then
+  `pending` after the replay, then `applied` after the consume;
+  `?replay_outcome=pending` / `not_replayed` / `applied` /
+  `duplicate` / `dead_lettered` return exactly the matching rows
+  (newest first), the two filters compose, and an unknown value
+  is 422; a second app instance on the same DB serves the same
+  outcome.
+- CLI: human output carries `outcome=not_replayed` then
+  `outcome=pending` then `outcome=applied`; `--json` and
+  `--latest --json` carry the field; `--replay-outcome pending` /
+  `not_replayed` return exactly the matching rows;
+  `--replay-outcome applied` with no match prints the no-rows
+  line; the two filters compose; an unknown `--replay-outcome`
+  value exits 2.
+- Live check beyond the tests: real CLI produce (4 sample events
+  + 1 poison sale) → consume (applied 4, dlq 1) → `dead-letters`
+  shows `outcome=not_replayed` → `dead-letter-replay
+  --corrections '{"quantity_sold": 5}'` (replay #1, offset 5) →
+  `dead-letters --json` shows `"replay_outcome": "pending"` →
+  consume (applied 1, `Recorded 1 replay outcome(s)`) →
+  `dead-letters --json` shows `"replay_outcome": "applied"`,
+  `--replay-outcome applied` returns the row, `--replay-outcome
+  pending` prints the no-rows line; a real uvicorn server served
+  `/dead-letters` (`[(1, 'applied')]`), `?replay_outcome=applied`,
+  `?replay_outcome=pending` (`[]`), `/dead-letters/latest`
+  (`replayed`, id 1, `applied`), and `?replay_outcome=nope`
+  returned 422.
+- **Tests: 156 passed** (145 previous, all still green, plus 11
+  M17). No schema version change, so no version-constant updates
+  were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The outcome is derived at read time, so it is only as fresh as
+  the last completed consume run: a replay consumed by a run
+  still in progress (or crashed mid-run, M14) stays `"pending"`
+  until a completed run decides it.
+- The listing now answers the whole queue per letter, but there
+  is still no aggregate view: an operator wanting "how many
+  letters are still awaiting a fix, per group" must count the
+  listing rows themselves. **Superseded by M18 below:** a
+  dead-letter queue summary (counts by group and `replay_outcome`)
+  is now derived at read time from the same tables, served by one
+  endpoint and one CLI command.
+- The Postgres store does not persist replays or outcomes (its
+  schema stays at version 1; the path is code-only and
+  unverified in any case).
+
+## M18: dead-letter queue summary (2026-11-18)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the counts are derived at
+  read time from the M12/M13/M14 tables, so no migration was needed
+  and no existing row is altered.
+- Store API on `SqliteStore`: `dead_letter_queue_summary(group=None)`
+  returns `{group: {"total": n, "not_replayed": n, "pending": n,
+  "applied": n, "duplicate": n, "dead_lettered": n}}` for every
+  group with recorded dead letters, in **one query** (each dead
+  letter classified by its latest replay for its own group — the
+  `MAX(id)` per (dead_letter_id, group) — and that replay's latest
+  outcome for its group, then `GROUP BY group_name,
+  replay_outcome`). Every row carries all five buckets plus
+  `total`, zeros included, so a group with nothing awaiting a fix
+  reads as zeros, not as a missing row. `group` restricts to one
+  consumer group; an unknown group returns `{}`. Empty store
+  returns `{}`.
+- `pharmaflow/observability.py`:
+  `render_dead_letter_queue_summary_prometheus` renders per-group,
+  per-outcome `pharmaflow_dead_letters_by_outcome_total` gauges,
+  all five outcomes per group **including zeros** (a zero is the
+  operator's answer, not missing data — unlike the M14 outcome
+  gauge, which omits unrecorded outcomes). An empty mapping renders
+  nothing.
+- API (version 0.13.0): `GET /dead-letter-summary` (one row per
+  group, sorted by group name; `?group=` restricts to one group;
+  an unknown group — or an empty store — returns `[]`), and
+  `/metrics` renders the per-group, per-outcome summary gauges
+  when any dead letter is recorded. No recorded dead letter means
+  no summary gauge, as before.
+- CLI: `dead-letter-summary --db <file> [--group G] [--json]`
+  prints one line per group (`group=... total=N
+  not_replayed=N pending=N applied=N duplicate=N
+  dead_lettered=N`); `--json` prints the same rows as JSON; an
+  empty store (or a group with no letters) prints "No dead
+  letters recorded."
+- Docs: `docs/OBSERVABILITY.md` updated (title, metrics table row,
+  new M18 section); README updated (endpoints, M18 section, test
+  count); the `sqlite_store.py` module docstring now lists M18.
+
+### Evidence: EXECUTED (`tests/test_m18.py`, 11 tests)
+
+- Store: empty store returns `{}` (and `{}` for a group filter);
+  two unreplayed letters map to `not_replayed 2`; a replayed
+  letter reads `pending 1` before the consume and `applied 1`
+  after it; a double replay maps to the *newer* replay's outcome
+  (`duplicate`, not `applied`); a state-failure replay
+  dead-lettered again gives `dead_lettered 1` plus the new dead
+  letter's `not_replayed 1` (total 2).
+- Cross-check: the summary counts equal the buckets the M17
+  listing assigns to the same rows (one applied, one pending in
+  the mixed scenario), so the two views cannot disagree.
+- Two groups: the second group re-reads the same events (valid
+  ones duplicates, poison ones re-dead-lettered under its name);
+  replaying only the first group's letter leaves the second
+  group's letters `not_replayed`; the group filter returns only
+  the requested group; an unknown group returns `{}`.
+- Prometheus render asserted (all five outcomes per group,
+  zeros included; empty mapping renders nothing).
+- API: empty store gives `[]`; after the scenario the summary
+  row is `total 2, not_replayed 1, pending 0, applied 1,
+  duplicate 0, dead_lettered 0`; `?group=` filters; an unknown
+  group gives `[]`; a second app instance on the same DB serves
+  the same summary; `/metrics` carries
+  `pharmaflow_dead_letters_by_outcome_total{group="reconciliation-v1",outcome="not_replayed"} 1`
+  (and `pending 0`), and no summary gauge on an empty store.
+- CLI: human output, `--json`, `--group` filter, and the
+  no-rows line asserted.
+- Live check beyond the tests: real CLI produce (1 valid + 2
+  poison events) → consume (applied 1, dlq 2) →
+  `dead-letter-summary` shows `total=2 not_replayed=2` →
+  `dead-letter-replay --corrections '{"quantity_sold": 5}'`
+  (replay #1) → summary shows `not_replayed=1 pending=1` →
+  consume (applied 1, `Recorded 1 replay outcome(s)`) →
+  `dead-letter-summary --json` shows `total=2 not_replayed=1
+  applied=1`; a real uvicorn server served
+  `/dead-letter-summary`, `?group=reconciliation-v1`,
+  `?group=nope` (`[]`), and `/metrics` with all five
+  `pharmaflow_dead_letters_by_outcome_total` gauges, and
+  `/dead-letters` still serves the per-letter listing alongside.
+- **Tests: 167 passed** (156 previous, all still green, plus 11
+  M18). No schema version change, so no version-constant updates
+  were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The summary is derived at read time, so it is only as fresh as
+  the recorded history: a dead letter from a crash-interrupted
+  run lives in the broker DLQ topic only and is not counted, and
+  a replay consumed by a run still in progress stays `"pending"`
+  until a completed run decides it.
+- The summary counts recorded dead letters only. It does not
+  count poison events still sitting in the broker DLQ topic that
+  no completed consume run has recorded; the live DLQ size is
+  still the M8 broker snapshot gauge.
+- **Superseded by M19 below:** the summary rows now carry the
+  oldest unresolved letter's `recorded_at` and age, so an
+  operator can see how long the oldest unfixed poison event has
+  been waiting.
+- The Postgres store does not persist dead letters, replays, or
+  outcomes (its schema stays at version 1; the path is code-only
+  and unverified in any case).
+
+## M19: dead-letter queue aging (2026-11-20)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the aging is derived at
+  read time from the M12/M13/M14 tables, so no migration was
+  needed and no existing row is altered.
+- Store API on `SqliteStore`: `dead_letter_queue_summary(group=None,
+  now=None)` — every group row now also carries
+  `oldest_unresolved_at` (the `recorded_at` of the group's oldest
+  recorded dead letter still awaiting a fix) and
+  `oldest_unresolved_age_seconds` (whole seconds from that
+  timestamp to `now`). "Unresolved" means `not_replayed` or
+  `pending`. A `dead_lettered` letter does not count: its replay
+  failed again, and the new dead letter that failure produced is
+  the unresolved one. A group with no unresolved letter carries
+  both fields as `None`. `now` is an optional aware `datetime`
+  (default: the current UTC time; a naive value is read as UTC)
+  so tests can pin the clock; a `recorded_at` in the future reads
+  as age 0, never negative (helper `_age_seconds`, next to
+  `_now()`). The aging comes from a second aggregate query over
+  the same classification the M18 counts and the M17 listing
+  use — `MIN(dl.recorded_at)` where the letter classifies as
+  `not_replayed` or `pending` — so the three views can never
+  disagree.
+- `pharmaflow/observability.py`:
+  `render_dead_letter_queue_summary_prometheus` additionally
+  renders one
+  `pharmaflow_dead_letter_oldest_unresolved_age_seconds{group}`
+  gauge per group that has an unresolved letter; a group with
+  none serves no age gauge (there is no oldest letter to age),
+  while its count gauges still render. The render reads the
+  aging fields with `.get`, so an M18-shaped summary (no aging
+  keys) still renders its counts.
+- API (version 0.14.0): `GET /dead-letter-summary` rows carry
+  the two aging fields (they flow through the existing row
+  construction), and `/metrics` renders the age gauge per group
+  with an unresolved letter.
+- CLI: `dead-letter-summary` prints
+  `oldest_unresolved=<timestamp> (<age>s ago)` on every
+  human-readable line, or `oldest_unresolved=none` when the
+  group has no unresolved letter; `--json` carries both fields.
+- Docs: `docs/OBSERVABILITY.md` updated (title, metrics table
+  row, new M19 section); README updated (M19 section, test
+  count 179); the `sqlite_store.py` module docstring now lists
+  M19 with M18.
+- M18 tests updated, not weakened in what they cover: the
+  exact-dict assertions on summary rows now compare the count
+  fields only (`_counts_only` helper), because the aging fields
+  depend on the wall clock at record time and cannot be pinned
+  in those tests; the M19 tests below cover the aging fields
+  with a pinned clock.
+
+### Evidence: EXECUTED (`tests/test_m19.py`, 12 tests)
+
+- Store: empty store returns `{}`; two unreplayed letters with
+  pinned `recorded_at` (12:00 and 13:00, `now` 14:00) read
+  oldest 12:00, age 7200; a replayed-but-not-consumed letter
+  stays the oldest unresolved (`pending`, age 7200); after the
+  consume applies it the oldest moves to the other letter
+  (13:00, age 3600), and with both applied both aging fields
+  are null; a state-failure replay dead-lettered again gives
+  the new letter as oldest (not the older original, which is
+  `dead_lettered`); a double replay maps to the newer replay's
+  `duplicate` outcome with null aging fields.
+- Two groups: each group's oldest is its own earlier letter
+  (first group 13:00/3600 after its #1 applied, second group
+  12:00/7200); the group filter returns only the requested
+  group; an unknown group returns `{}`.
+- A `recorded_at` in the future (both letters pinned after
+  `now`) reads age 0, never negative.
+- Cross-check: the summary's oldest unresolved letter is the
+  oldest letter the M17 listing classifies `not_replayed` or
+  `pending` (one applied, one pending in the mixed scenario),
+  so the two views cannot disagree.
+- Prometheus render asserted (age gauge present with the pinned
+  value; absent for a group with no unresolved letter while its
+  count gauges still render; an M18-shaped row without aging
+  keys still renders its counts; empty mapping renders nothing).
+- API: empty store gives `[]`; after the scenario the row
+  carries `oldest_unresolved_at` equal to the unresolved
+  letter's `recorded_at` and an integer age >= 0, and
+  `/metrics` carries the age gauge; after applying the last
+  letter both fields are null and the gauge is gone.
+- CLI: human output carries `oldest_unresolved=<timestamp>
+  (<age>s ago)`; `--json` carries both fields; after applying
+  the last letter the line ends `oldest_unresolved=none`.
+- Live check beyond the tests: real CLI produce (4 sample
+  events + 2 poison sales) → consume (applied 4, dlq 2) →
+  `dead-letter-summary` shows `total=2 not_replayed=2
+  oldest_unresolved=2026-11-21T03:54:56.293054+00:00 (0s ago)`
+  → `dead-letter-replay --corrections '{"quantity_sold": 5}'`
+  (replay #1) → summary shows `not_replayed=1 pending=1`,
+  oldest unchanged → consume (applied 1, `Recorded 1 replay
+  outcome(s)`) → `dead-letter-summary --json` shows `total=2
+  not_replayed=1 applied=1` with the oldest now the second
+  letter's timestamp, age 0; a real uvicorn server served
+  `/dead-letter-summary` (age 12s at read time) and `/metrics`
+  with the
+  `pharmaflow_dead_letter_oldest_unresolved_age_seconds` gauge.
+- **Tests: 179 passed** (167 previous, all still green, plus 12
+  M19). No schema version change, so no version-constant updates
+  were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The aging is derived at read time, so it is only as fresh as
+  the recorded history: a dead letter from a crash-interrupted
+  run lives in the broker DLQ topic only and is not aged, and
+  a replay consumed by a run still in progress stays `"pending"`
+  until a completed run decides it.
+- The summary ages recorded dead letters only. It does not age
+  poison events still sitting in the broker DLQ topic that no
+  completed consume run has recorded; the live DLQ size is
+  still the M8 broker snapshot gauge.
+- **Superseded by M20 below:** the summary's oldest letter can
+  now be replayed directly, without looking up its record id.
+- The Postgres store does not persist dead letters, replays, or
+  outcomes (its schema stays at version 1; the path is code-only
+  and unverified in any case).
+
+## M20: oldest-first replay (2026-11-23)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the selection is one query
+  over the M12/M13 tables, and the replay itself is the same M13
+  re-publish, so no migration was needed and no existing row is
+  altered.
+- Store API on `SqliteStore`: `oldest_unreplayed_dead_letter(group)`
+  returns the group's oldest recorded dead letter with no replay
+  for its own group (`NOT EXISTS` on `dead_letter_replays` keyed
+  to the dead letter and its own group), ordered by `recorded_at`
+  then row id, or `None` when the group has no unreplayed letter.
+  Which letter counts as the oldest is a deliberate choice, not an
+  oversight: a letter whose latest replay is still pending already
+  has a replay in flight, and replaying it again would only
+  publish a duplicate the consumer dedupes by event id, so it is
+  skipped; a letter whose replay was dead-lettered again is
+  superseded by the new dead letter that failure produced, so that
+  new row is the candidate instead; a replay recorded for a
+  different group never counts for this group. This is narrower
+  than M19's "unresolved" (`not_replayed` or `pending`): the M19
+  age gauge answers how long the oldest unfixed poison event has
+  waited, while replay-oldest answers which letter still needs a
+  replay action.
+- `streaming.replay_oldest_dead_letter(log_dir, db_path, group,
+  corrections=None)`: finds that letter and delegates to
+  `replay_dead_letter` with its record id, so the same validation,
+  event-id, and recording rules apply — the corrected event is
+  published through the normal consumer path, and its outcome is
+  decided by the next `stream-consume` run. A group with no
+  unreplayed letter raises `ValueError` and records nothing; a
+  payload that still fails validation raises `EventValidationError`
+  the same way `replay_dead_letter` does, and the letter stays
+  replayable.
+- API (version 0.15.0): `POST /dead-letters/replay-oldest`
+  (201; body `{"group": "...", "corrections": {...}}`, the group
+  is required; the response is the recorded replay with
+  `outcome` always `"pending"` — the same shape as the M13
+  endpoint). 404 when the group has no unreplayed letter, 422
+  when the group is missing, the corrections are not a JSON
+  object, or the corrected payload still fails validation, 400
+  for a replay that cannot proceed, 503 when no broker log
+  directory is configured via `PHARMAFLOW_STREAM_LOG_DIR`.
+- CLI: `dead-letter-replay-oldest --db <file> --log-dir <dir>
+  --group G [--corrections '{"field": value}']` (exit 2 on a
+  missing DB, bad JSON, no unreplayed letter, or still-invalid
+  corrections).
+- Docs: `docs/OBSERVABILITY.md` updated (title, new M20 section);
+  README updated (endpoints, M20 section, test count); the
+  `sqlite_store.py` module docstring now lists M20.
+
+### Evidence: EXECUTED (`tests/test_m20.py`, 12 tests)
+
+- Store: empty store returns `None`; two unreplayed letters
+  with pinned `recorded_at` (12:00 and 13:00) return #1, then
+  #2 after #1 is replayed; a pending letter is skipped even
+  though it is older (the candidate is #2); a state-failure
+  replay dead-lettered again gives the new letter #2 as the
+  candidate, not the older original #1; a replay recorded for
+  another group does not count (the letter stays the candidate
+  for its own group); two letters with the same `recorded_at`
+  tie-break by row id (#1).
+- Function: replay-oldest with corrections replays #1 then #2
+  in age order (replay ids 1 and 2), each applying on the next
+  consume (MED-001 100 to 95, MED-002 50 to 46); a
+  still-invalid correction raises `EventValidationError`,
+  records nothing, and leaves the letter replayable; a group
+  with nothing to replay raises `ValueError`.
+- Cross-check: the letter replay-oldest picks is the oldest
+  letter the M17 listing classifies `not_replayed`, so the two
+  views cannot disagree.
+- API: empty store gives 404; missing or empty group 422;
+  non-object corrections 422; unknown group 404; a
+  still-invalid correction is 422 and records nothing; two
+  successful calls return 201 with `dead_letter_id` 1 then 2
+  and `outcome` pending; the third call is 404; a second app
+  instance on the same DB serves the same replay history; an
+  app without a broker log dir returns 503 naming
+  `PHARMAFLOW_STREAM_LOG_DIR`.
+- CLI: empty queue exits 2 naming the missing letter; bad JSON
+  exits 2 and records nothing; two successful calls print
+  `oldest unreplayed dead letter #1` / `#2` with replay ids;
+  the third call exits 2.
+- Live check beyond the tests: real CLI produce (4 sample
+  events + 2 poison sales) → consume (applied 4, dlq 2) →
+  `dead-letter-summary` shows `total=2 not_replayed=2
+  oldest_unresolved=<ts> (0s ago)` →
+  `dead-letter-replay-oldest --corrections '{"quantity_sold": 5}'`
+  (replay #1 for letter #1) → summary shows `not_replayed=1
+  pending=1`, oldest unchanged (13s ago) → consume (applied 1,
+  `Recorded 1 replay outcome(s)`) → stock MED-002, consume →
+  `dead-letter-replay-oldest --corrections '{"quantity_sold": 4}'`
+  (replay #2 for letter #2) → consume (applied 1, `Recorded 1
+  replay outcome(s)`) → `dead-letter-summary --json` shows
+  `total=2 applied=2` with both aging fields null → a further
+  `dead-letter-replay-oldest` exits 2 (`no unreplayed dead
+  letter recorded for group 'reconciliation-v1'`); a real
+  uvicorn server served `POST /dead-letters/replay-oldest`
+  (201, replay #1 for letter #1, then 201, replay #2 for
+  letter #2), a third POST returned 404, a missing group
+  returned 422, `/dead-letter-replays` listed both replays,
+  `/dead-letter-summary` showed `pending 2` with the age gauge
+  at 3s, and a second server without a broker log dir returned
+  503 naming `PHARMAFLOW_STREAM_LOG_DIR`.
+- **Tests: 191 passed** (179 previous, all still green, plus 12
+  M20). No schema version change, so no version-constant updates
+  were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- Replay-oldest always acts on the oldest letter that still
+  needs a replay. There is no way to replay the *second*
+  oldest without replaying the first, or to replay the oldest
+  letter of a group other than by naming the group — the
+  operator still picks the group, and the queue order within
+  it is fixed at oldest first.
+- The Postgres store does not persist dead letters, replays, or
+  outcomes (its schema stays at version 1; the path is code-only
+  and unverified in any case).
+- **Superseded in part by M21 below:** the operator can now
+  preview which letter replay-oldest would act on and what the
+  corrected payload would be, before publishing anything. The
+  fixed oldest-first order itself is unchanged.
+
+## M21: oldest-first replay preview (2026-11-25)
+
+### What was built: EXECUTED
+
+- No schema change (still version 6): the preview reads the
+  same M12/M13 tables and the same broker record a replay
+  reads, and writes nothing.
+- `streaming.ReplayPreview` plus
+  `preview_oldest_dead_letter_replay(log_dir, db_path, group,
+  corrections=None)`: selects the group's oldest unreplayed
+  dead letter (the M20 selection), reads the original record
+  back from the broker, applies the corrections, and runs the
+  same validation — then stops. Nothing is published and
+  nothing is recorded, so the letter stays the replay-oldest
+  candidate. The preview carries the letter (id, source
+  coordinates, the errors that dead-lettered it, recorded_at),
+  the original payload, the corrected payload, and `valid`
+  plus `validation_errors`. A still-invalid fix is reported in
+  the preview, not raised; the structural failures keep
+  raising `ValueError` (no unreplayed letter, original record
+  missing from the broker log, broker record at the letter's
+  coordinates carrying a different event id).
+- The preview and the real replay share one preparation path
+  (`_prepare_replay`, extracted from `replay_dead_letter` in
+  this milestone), so a valid preview's corrected payload is
+  exactly the parsed event a replay publishes; an invalid
+  preview shows the attempted overlay. Replay behaviour is
+  unchanged: an event-id-changing correction still raises
+  `ValueError`, a still-invalid payload still raises
+  `EventValidationError`, and the M13/M20 tests pass
+  unmodified. A valid preview validates the payload only —
+  whether the replayed event applies at consume time is still
+  decided by the next `stream-consume` run (a state-failure
+  sale previews valid and dead-letters again until its SKU
+  exists; asserted in tests).
+- API (version 0.16.0): `POST /dead-letters/replay-oldest/preview`
+  (200; same body as M20, group required; a still-invalid
+  payload is a 200 preview with `valid` false). 404 when the
+  group has no unreplayed letter, 422 when the group is
+  missing or the corrections are not a JSON object, 400 for a
+  preview that cannot proceed, 503 when no broker log
+  directory is configured.
+- CLI: `dead-letter-replay-oldest --dry-run` prints the
+  preview (letter, source, original errors, original and
+  corrected payloads, validation result) and exits 0 when a
+  preview is produced, including an invalid one; `--json`
+  prints the preview as JSON. Exit 2 keeps the M20 meanings
+  (missing DB, bad JSON, no unreplayed letter).
+- Docs: `docs/OBSERVABILITY.md` updated (title, new M21
+  section); README updated (endpoints, M21 section, test
+  count).
+
+### Evidence: EXECUTED (`tests/test_m21.py`, 11 tests)
+
+- Valid preview: letter #1 selected with pinned timestamps,
+  original quantity -2 and corrected quantity 5 shown, broker
+  lag and per-partition end offsets identical before and
+  after, replay count 0, letter #1 still the candidate.
+- Preview then replay: the replay acts on the previewed
+  letter and its recorded `corrected_event` equals the
+  preview's exactly; the next consume applies it (MED-001
+  100 to 95).
+- Invalid fix (quantity -5, and no corrections): `valid`
+  false with the quantity error named, attempted overlay
+  shown, broker state unchanged, nothing recorded. An
+  event-id-changing correction previews invalid with the
+  event-id error.
+- Selection matches M20: a pending letter is skipped (the
+  preview shows letter #2); a state-failure letter previews
+  payload-valid and still dead-letters again on the real
+  replay until its SKU exists; no unreplayed letter and a
+  missing broker record raise `ValueError` and record
+  nothing.
+- API: 404/422 cases, invalid fix returns 200 with `valid`
+  false, valid preview returns the payloads, `/dead-letter-replays`
+  stays empty after previews, the real replay then returns
+  201 with a `corrected_event` equal to the preview's; an app
+  without a broker log dir returns 503.
+- CLI: empty queue exits 2; dry run prints the preview with
+  `validation: valid` and records nothing; an invalid fix
+  exits 0 with `validation: INVALID`; `--json` parses with
+  `dry_run` true; the real replay afterwards is replay #1.
+- Live check beyond the tests: real CLI produce (stock + 1
+  poison sale) → consume (applied 1, dlq 1) → dry run with an
+  invalid fix (INVALID, exit 0) → dry run `--json` with a
+  good fix (`valid` true) → `dead-letter-replays` still
+  empty → real replay-oldest (replay #1) → consume applied
+  it → summary `total=1 applied=1`; a real uvicorn server
+  served the preview endpoint (200 valid, 200 with `valid`
+  false for the invalid fix, 422 for a missing group),
+  `/dead-letter-replays` stayed `[]` after the previews, and
+  the real replay-oldest POST returned 201 with the
+  previewed payload.
+- **Tests: 202 passed** (191 previous, all still green, plus
+  11 M21). No schema version change, so no version-constant
+  updates were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The preview covers the oldest-first path only. Previewing
+  a replay for an explicit record id (`dead-letter-replay`
+  by id) is not built; the shared `_prepare_replay` path is
+  where it would attach. **Superseded by M22 below:** the
+  by-id preview is built on that same path.
+- The preview validates the payload, not apply-time state:
+  a preview-valid event can still dead-letter again at
+  consume time (unknown SKU, negative stock), and the
+  preview says so rather than predicting the outcome.
+- The Postgres store does not persist dead letters, replays,
+  or outcomes (its schema stays at version 1; the path is
+  code-only and unverified in any case).
+
+## M22: replay preview by record id (2026-11-27)
+
+### What was built: EXECUTED
+
+- `streaming.preview_dead_letter_replay(log_dir, db_path,
+  record_id, corrections=None, group=None)`: the dry run for
+  the M13 by-id replay, extending the M21 preview to an
+  explicit record id so any recorded letter can be checked
+  before replay, not only the group's oldest. It runs the
+  same `_prepare_replay` path (original record read back,
+  corrections overlaid, `parse_event` plus event-id rules)
+  and stops: nothing is published, nothing is recorded, and
+  the letter stays replayable. There is no candidate
+  selection — a letter that already has a replay can still
+  be previewed. The preview's `group` mirrors
+  `replay_dead_letter` (the group a real replay would record
+  under: the letter's own group unless overridden). Preview
+  assembly is shared with M21 (`_build_preview`), so the two
+  previews report identical fields for the same letter and
+  corrections. Replay behaviour is unchanged.
+- API (version 0.17.0): `POST
+  /dead-letters/{record_id}/replay/preview` (200; same body
+  as the M13 replay; a still-invalid payload is a 200
+  preview with `valid` false). 404 for an unknown id, 422
+  when the corrections are not a JSON object, 400 for a
+  preview that cannot proceed, 503 when no broker log
+  directory is configured.
+- CLI: `dead-letter-replay --dry-run` prints the preview
+  and exits 0 when a preview is produced, including an
+  invalid one; `--json` prints the preview as JSON. Exit 2
+  keeps the M13 meanings (missing DB, bad JSON, unknown id).
+  Preview printing is shared with the M21 dry run
+  (`_print_replay_preview`).
+- Docs: `docs/OBSERVABILITY.md` updated (title, new M22
+  section); README updated (endpoints, M22 section, test
+  count).
+
+### Evidence: EXECUTED (`tests/test_m22.py`, 12 tests)
+
+- Valid preview by id on letter #2 (not the oldest):
+  original quantity -3 and corrected quantity 4 shown,
+  broker lag and per-partition end offsets identical before
+  and after, replay count 0.
+- Preview then replay: the replay's recorded
+  `corrected_event` equals the preview's exactly; the next
+  consume applies it (MED-002 50 to 46 after stocking).
+- Invalid fix (quantity -5, and no corrections): `valid`
+  false with the quantity error named, attempted overlay
+  shown, broker state unchanged, nothing recorded. An
+  event-id-changing correction previews invalid with the
+  event-id error.
+- Unknown id and a missing broker record raise `ValueError`
+  and record nothing. A group override previews under the
+  override group, and the real replay with the same override
+  records under it with the previewed payload. A letter
+  with a replay already in flight still previews by id
+  (no candidate selection). For the same letter and
+  corrections the by-id preview's `to_dict()` equals the
+  M21 oldest-first preview's exactly.
+- API: 404/422 cases, invalid fix returns 200 with `valid`
+  false, valid preview returns the payloads,
+  `/dead-letter-replays` stays empty after previews, the
+  real replay then returns 201 with a `corrected_event`
+  equal to the preview's; an app without a broker log dir
+  returns 503.
+- CLI: unknown id exits 2; dry run prints the preview with
+  `validation: valid` and records nothing; an invalid fix
+  exits 0 with `validation: INVALID`; `--json` parses with
+  `dry_run` true; the real replay afterwards is replay #1.
+- Live check beyond the tests: real CLI produce (stock + 2
+  poison sales) → consume (applied 1, dlq 2) → dry run on
+  #2 with an invalid fix (INVALID, exit 0) → dry run `--json`
+  with a good fix (`valid` true) → `dead-letter-replays`
+  still empty → unknown id exit 2 → real replay of #2
+  (replay #1) → consume applied it → summary `total=2
+  applied=1`; a real uvicorn server served the preview
+  endpoint (200 valid, 200 with `valid` false for the
+  invalid fix, 404 unknown id, 422 non-object corrections),
+  `/dead-letter-replays` still held only replay #1 after
+  the previews, and the real replay POST returned 201 with
+  a payload equal to the preview's.
+- **Tests: 214 passed** (202 previous, all still green, plus
+  12 M22). No schema version change, so no version-constant
+  updates were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- Both replay paths now have dry runs, but there is no
+  batch replay: an operator clearing several state-failure
+  letters (payload-valid, e.g. sales for SKUs stocked since)
+  still replays them one at a time.
+- The preview validates the payload, not apply-time state:
+  a preview-valid event can still dead-letter again at
+  consume time (unknown SKU, negative stock), and the
+  preview says so rather than predicting the outcome.
+- The Postgres store does not persist dead letters, replays,
+  or outcomes (its schema stays at version 1; the path is
+  code-only and unverified in any case).
+
 ## Acceptance check (foundation slice)
 
 - [x] Valid import persists inventory by SKU
@@ -1203,6 +2047,98 @@ alone.
   `/metrics` (API 0.9.0) serve the stored history; 126 tests green.
   A replay with no outcome row has not been consumed yet
   (pending). The Postgres store does not persist outcomes.
+- **M15: Outcome status on the replay listing (done, 2026-11-11):**
+  every replay response carries `outcome` — the latest outcome
+  for the replay's own group, or `"pending"` — derived at read
+  time from the M14 outcome table in one query for the whole
+  listing (`latest_outcomes_for_replays`); `GET
+  /dead-letter-replays` accepts `?outcome=` and the CLI
+  `--outcome` to filter to one status (API 0.10.0); no schema
+  change, still version 6; 136 tests green. The dead-letter
+  listing now says whether a dead letter has been replayed — that
+  is M16 below.
+- **M16: Replay status on the dead-letter listing (done, 2026-11-13):**
+  every dead-letter response carries `replay_status`
+  (`"replayed"` / `"not_replayed"` for the letter's own group) and
+  `latest_replay_id`, derived at read time from the M13 replay
+  table in one query for the whole listing
+  (`latest_replays_for_dead_letters`); `GET /dead-letters`
+  accepts `?replay_status=` and the CLI `--replay-status` to
+  filter to one status (API 0.11.0); no schema change, still
+  version 6; 145 tests green. The listing still does not say
+  whether the replay worked — that is M17 below.
+- **M17: Replay outcome on the dead-letter listing (done,
+  2026-11-16):** every dead-letter response carries
+  `replay_outcome` (`"not_replayed"` / `"pending"` /
+  `"applied"` / `"duplicate"` / `"dead_lettered"` — the latest
+  replay's latest outcome for the letter's own group), derived at
+  read time from the M13 replay and M14 outcome tables in the same
+  two one-query lookups M15/M16 already use
+  (`latest_replay_outcomes_for_dead_letters`); `GET /dead-letters`
+  accepts `?replay_outcome=` and the CLI `--replay-outcome` to
+  filter to one outcome, composing with the M16 filter
+  (API 0.12.0); no schema change, still version 6; 156 tests green.
+  The listing still has no aggregate view — that is M18 below.
+- **M18: Dead-letter queue summary (done, 2026-11-18):** per-group
+  counts of recorded dead letters by replay outcome (`total` plus
+  `not_replayed` / `pending` / `applied` / `duplicate` /
+  `dead_lettered`, zeros included), derived at read time from the
+  M12/M13/M14 tables in a single query
+  (`dead_letter_queue_summary`); `GET /dead-letter-summary`
+  (optional `?group=`), `dead-letter-summary` CLI, and
+  `pharmaflow_dead_letters_by_outcome_total` gauges on `/metrics`
+  (API 0.13.0); no schema change, still version 6; 167 tests green.
+  The summary counts recorded letters only — that is the M19
+  item below.
+- **M19: Dead-letter queue aging (done, 2026-11-20):** each
+  summary row also carries `oldest_unresolved_at` and
+  `oldest_unresolved_age_seconds` — the recorded time and age of
+  the group's oldest letter still awaiting a fix (`not_replayed`
+  or `pending`; a `dead_lettered` letter does not count, its new
+  dead letter is the unresolved one), null when the group has
+  none — derived by a second aggregate query over the same
+  classification; `GET /dead-letter-summary` and the
+  `dead-letter-summary` CLI carry both fields, and `/metrics`
+  renders `pharmaflow_dead_letter_oldest_unresolved_age_seconds`
+  per group with an unresolved letter (API 0.14.0); no schema
+  change, still version 6; 179 tests green. The summary still
+  cannot replay the oldest letter by itself — that is the M20
+  item below.
+- **M20: Oldest-first replay (done, 2026-11-23):** a group's
+  oldest recorded dead letter with no replay for its own group
+  yet can be replayed without knowing its record id
+  (`dead-letter-replay-oldest` CLI, `POST
+  /dead-letters/replay-oldest`, API 0.15.0), so an operator can
+  work the queue in age order; a pending letter already has a
+  replay in flight and is skipped, and a dead-lettered-again
+  letter is superseded by the new dead letter its failed replay
+  produced. Selection is one query over the M12/M13 tables
+  (`oldest_unreplayed_dead_letter`); the replay itself is the
+  same M13 re-publish, validated through the same `parse_event`
+  rules. No schema change, still version 6; 191 tests green.
+  The queue order within a group is fixed at oldest first.
+- **M21: Oldest-first replay preview (done, 2026-11-25):** the
+  dry run for M20 (`dead-letter-replay-oldest --dry-run`,
+  `POST /dead-letters/replay-oldest/preview`, API 0.16.0)
+  shows which letter replay-oldest would replay and what the
+  corrected payload would look like, publishing and recording
+  nothing; a still-invalid fix returns a preview with `valid`
+  false instead of failing. Preview and replay share one
+  preparation path (`_prepare_replay`), so a valid preview's
+  payload is exactly what the replay publishes. No schema
+  change, still version 6; 202 tests green. Previewing a
+  replay by explicit record id is M22 below.
+- **M22: Replay preview by record id (done, 2026-11-27):**
+  the M21 dry run extended to an explicit dead-letter id
+  (`dead-letter-replay --dry-run`, `POST
+  /dead-letters/{id}/replay/preview`, API 0.17.0), so any
+  recorded letter can be checked before replay, not only
+  the oldest; no candidate selection, so a letter with a
+  replay already in flight still previews. Preview assembly
+  is shared with M21 (`_build_preview`) on the same
+  `_prepare_replay` path. No schema change, still version 6;
+  214 tests green. There is still no batch replay — that is
+  the M23 candidate below.
 
 ## Next actionable task
 
@@ -1214,18 +2150,29 @@ scenarios against `PostgresStore`; (2) real Redpanda: the
 runs — the workflow file is still absent from the public branch
 (verified 2026-10-28; the GitHub App lacks workflows permission, so
 it needs a permission grant or a web-UI upload by Franklin). M8
-through M13 are already on GitHub (remote head 9639a00b, verified
-2026-11-07); M14 is the next push.
+through M14 are already on GitHub (remote head af61a4ec, verified
+2026-11-09); M15, M16, M17, M18, M19, M20, M21, and M22 are the next
+push (attempted 2026-11-13, 2026-11-16, 2026-11-18, four times
+2026-11-20, three times 2026-11-23, three times 2026-11-25, and
+three times 2026-11-27 — each attempt died on a service restart
+with no approval card pending; see PORTFOLIO_STATUS.md session
+2026-11-27).
 (b) recording runs executed under Airflow (DAG wires task callables,
 not `run_daily`) is future work, not claimed.
-(c) **M15 candidate — outcome status on the replay listing:**
-  `GET /dead-letter-replays` (and the CLI) currently returns
-  replays without their outcomes; an operator listing replays must
-  call `/replay-outcomes` (or one single-replay call per replay) to
-  learn which are pending, applied, duplicated, or dead-lettered
-  again. Attach each replay's latest outcome (or `pending`) to the
-  listing rows, so one call answers the whole queue.
-(Done in M14: replay outcome linkage. Done in M13: dead-letter replay. Done in M12: durable dead-letter history. Done in M11: durable
+(c) **M16 done (2026-11-13):** replay status on the
+dead-letter listing (see STATUS.md M16 section).
+(d) **M17 done (2026-11-16):** replay outcome on the
+dead-letter listing (see STATUS.md M17 section).
+(e) **M18 done (2026-11-18):** dead-letter queue summary (see
+STATUS.md M18 section).
+(f) **M19 done (2026-11-20):** dead-letter queue aging (see
+STATUS.md M19 section).
+(g) **M20 done (2026-11-23):** oldest-first replay (see STATUS.md M20 section).
+(h) **M21 done (2026-11-25):** oldest-first replay preview (see STATUS.md M21 section).
+(i) **M22 done (2026-11-27):** replay preview by record id (see STATUS.md M22 section).
+(j) **M23 candidate — batch replay of payload-valid letters:** replay a group's unreplayed letters whose payloads already parse (state failures, e.g. sales for SKUs stocked since they dead-lettered) in oldest-first order up to a limit, reporting each letter's replay result; letters needing corrections are skipped and reported, not replayed. Builds on the M22 preview (`valid` with no corrections) as the selection test.
+(Done in M19: dead-letter queue aging. Done in M18: dead-letter queue summary. Done in M15: outcome status on the replay listing. Done in M14:
+replay outcome linkage. Done in M13: dead-letter replay. Done in M12: durable dead-letter history. Done in M11: durable
 stream-consumption history. Done in M10:
 durable ingestion counters. Done in M9: durable pipeline-run
 history. Done in M8: pipeline/streaming metrics: consumer lag and
