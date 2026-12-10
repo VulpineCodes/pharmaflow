@@ -59,11 +59,21 @@ def main(argv=None) -> int:
     p_run.add_argument("--data-dir", default="sample_data", help="Directory containing inventory.csv / sales.csv")
     p_run.add_argument("--date", default=None, help="Logical date YYYY-MM-DD (default: today)")
     p_run.add_argument("--retries", type=int, default=2, help="Retries per task after the first attempt (default: 2)")
+    p_rtp = sub.add_parser("run-task-path", help="Run the daily pipeline through the recorded task wrappers, as Airflow would (M25)")
+    p_rtp.add_argument("--db", required=True, help="SQLite database file for the operational store")
+    p_rtp.add_argument("--data-dir", default="sample_data", help="Directory containing inventory.csv / sales.csv")
+    p_rtp.add_argument("--date", default=None, help="Logical date YYYY-MM-DD (default: today)")
+    p_rtp.add_argument("--retries", type=int, default=2, help="Retries per task after the first attempt (default: 2)")
     p_pr = sub.add_parser("pipeline-runs", help="List recorded daily-pipeline runs, newest first (M9)")
     p_pr.add_argument("--db", required=True, help="SQLite database file written by a previous `run-daily` run")
     p_pr.add_argument("--latest", action="store_true", help="Show only the most recent run")
     p_pr.add_argument("--limit", type=int, default=20, help="Runs to show (default: 20, max: 100)")
     p_pr.add_argument("--json", action="store_true", help="Print runs as JSON instead of human-readable lines")
+    p_prp = sub.add_parser("pipeline-runs-prune", help="Prune old recorded pipeline runs, keeping the newest per source (M27)")
+    p_prp.add_argument("--db", required=True, help="SQLite database file written by a previous `run-daily` run")
+    p_prp.add_argument("--keep-per-source", type=int, default=10, help="Newest runs to keep per source (default: 10, max: 100)")
+    p_prp.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting anything")
+    p_prp.add_argument("--json", action="store_true", help="Print the prune report as JSON instead of human-readable lines")
     p_sp = sub.add_parser("stream-produce", help="Publish events from a JSONL/JSON file to the file-log broker (M4)")
     p_sp.add_argument("--log-dir", required=True, help="Broker log directory (created if missing)")
     p_sp.add_argument("--events", required=True, help="Events file: JSON Lines or a JSON array of event objects")
@@ -102,6 +112,13 @@ def main(argv=None) -> int:
     p_dlro.add_argument("--corrections", default=None, help="JSON object of field overrides applied to the original payload (omit to re-publish unchanged)")
     p_dlro.add_argument("--dry-run", action="store_true", help="Preview only: show the letter replay-oldest would replay and the corrected payload, publishing and recording nothing (M21)")
     p_dlro.add_argument("--json", action="store_true", help="With --dry-run, print the preview as JSON instead of human-readable lines")
+    p_dlrb = sub.add_parser("dead-letter-replay-batch", help="Replay a group's unreplayed dead letters whose payloads already parse, oldest first; letters needing corrections are skipped and reported (M23; --dry-run previews it, M24)")
+    p_dlrb.add_argument("--db", required=True, help="SQLite database file holding the recorded dead letters")
+    p_dlrb.add_argument("--log-dir", required=True, help="Broker log directory holding the original records")
+    p_dlrb.add_argument("--group", required=True, help="Consumer group whose unreplayed dead letters to sweep")
+    p_dlrb.add_argument("--limit", type=int, default=20, help="Unreplayed letters to examine, oldest first (default: 20, max: 100)")
+    p_dlrb.add_argument("--dry-run", action="store_true", help="Preview only: show which letters a batch would replay or skip, publishing and recording nothing (M24)")
+    p_dlrb.add_argument("--json", action="store_true", help="Print the batch report as JSON instead of human-readable lines")
     p_dlrs = sub.add_parser("dead-letter-replays", help="List recorded dead-letter replays, newest first (M13, M15: each row carries its outcome status)")
     p_dlrs.add_argument("--db", required=True, help="SQLite database file written by a previous `dead-letter-replay` run")
     p_dlrs.add_argument("--dead-letter-id", type=int, default=None, help="Show only replays of this dead letter")
@@ -307,6 +324,74 @@ def main(argv=None) -> int:
         print("  outcome is decided by the next stream-consume run "
               "(applied / duplicate / dead-lettered again)")
         return 0
+    if args.cmd == "dead-letter-replay-batch":
+        import json as _json
+        from pharmaflow.streaming import (
+            preview_batch_replay,
+            replay_valid_dead_letters,
+        )
+        if not Path(args.db).exists():
+            print(f"ERROR: database not found: {args.db}"); return 2
+        if args.dry_run:
+            try:
+                preview = preview_batch_replay(
+                    args.log_dir, args.db, args.group, limit=args.limit)
+            except ValueError as exc:
+                print(f"ERROR: {exc}"); return 2
+            if args.json:
+                print(_json.dumps(preview.to_dict(), indent=2, default=str))
+                return 0
+            if not preview.entries:
+                print(f"No unreplayed dead letters for group {preview.group}.")
+                return 0
+            for entry in preview.entries:
+                if entry.status == "would_replay":
+                    print(f"Would replay dead letter "
+                          f"#{entry.dead_letter_id} "
+                          f"(event_id={entry.event_id})")
+                else:
+                    print(f"Would skip dead letter "
+                          f"#{entry.dead_letter_id} "
+                          f"(event_id={entry.event_id or '(none)'}): "
+                          f"needs corrections")
+                    for err in entry.errors:
+                        print(f"  - {err}")
+            print(f"Batch replay preview for group {preview.group}: "
+                  f"examined={preview.examined} "
+                  f"would_replay={preview.would_replay} "
+                  f"would_skip={preview.would_skip}")
+            print("  dry run: nothing published, nothing recorded; "
+                  "every examined letter stays a batch candidate")
+            return 0
+        try:
+            result = replay_valid_dead_letters(
+                args.log_dir, args.db, args.group, limit=args.limit)
+        except ValueError as exc:
+            print(f"ERROR: {exc}"); return 2
+        if args.json:
+            print(_json.dumps(result.to_dict(), indent=2, default=str))
+            return 0
+        if not result.entries:
+            print(f"No unreplayed dead letters for group {result.group}.")
+            return 0
+        for entry in result.entries:
+            if entry.status == "replayed":
+                print(f"Replayed dead letter #{entry.dead_letter_id} "
+                      f"(event_id={entry.event_id}) as replay "
+                      f"#{entry.replay_id} partition={entry.partition} "
+                      f"offset={entry.offset}")
+            else:
+                print(f"Skipped dead letter #{entry.dead_letter_id} "
+                      f"(event_id={entry.event_id or '(none)'}): "
+                      f"needs corrections")
+                for err in entry.errors:
+                    print(f"  - {err}")
+        print(f"Batch replay for group {result.group}: "
+              f"examined={result.examined} replayed={result.replayed} "
+              f"skipped={result.skipped}")
+        print("  outcomes are decided by the next stream-consume run "
+              "(applied / duplicate / dead-lettered again)")
+        return 0
     if args.cmd == "dead-letter-replays":
         import json as _json
         if not Path(args.db).exists():
@@ -506,8 +591,33 @@ def main(argv=None) -> int:
                 f"{o['name']}:{o['status']}({o['attempts']})"
                 for o in r.result_dict.get("outcomes", [])
             )
+            source = r.result_dict.get("source", "run-daily")
             print(f"#{r.run_id} logical_date={r.logical_date} recorded_at={r.recorded_at} "
-                  f"succeeded={r.succeeded} failed_task={r.failed_task} {tasks}")
+                  f"succeeded={r.succeeded} failed_task={r.failed_task} source={source} {tasks}")
+        return 0
+    if args.cmd == "pipeline-runs-prune":
+        import json as _json
+        if not Path(args.db).exists():
+            print(f"ERROR: database not found: {args.db}"); return 2
+        store = SqliteStore(args.db)
+        try:
+            report = store.prune_pipeline_runs(
+                keep_per_source=args.keep_per_source, dry_run=args.dry_run)
+        except ValueError as exc:
+            print(f"ERROR: {exc}"); return 2
+        finally:
+            store.close()
+        if args.json:
+            print(_json.dumps(report, indent=2, default=str))
+            return 0
+        verb = "Would prune" if report["dry_run"] else "Pruned"
+        print(f"{verb} {report['pruned']} pipeline run(s) "
+              f"(kept {report['kept']}, keep_per_source={report['keep_per_source']})")
+        for source in sorted(report["per_source"]):
+            row = report["per_source"][source]
+            ids = ", ".join(f"#{i}" for i in row["pruned_ids"])
+            print(f"  {source}: kept {row['kept']}, pruned {row['pruned']}"
+                  + (f" ({ids})" if ids else ""))
         return 0
     if args.cmd == "run-daily":
         from .orchestration import render_pipeline_result, run_daily
@@ -515,6 +625,14 @@ def main(argv=None) -> int:
         result = run_daily(args.db, args.data_dir, logical_date=logical, retries=args.retries, today=logical)
         print(render_pipeline_result(result), end="")
         print(f"Recorded as pipeline run #{result.run_id} (logical date {result.logical_date})")
+        return 0 if result.succeeded else 1
+    if args.cmd == "run-task-path":
+        from .orchestration import render_pipeline_result
+        from .task_run import run_task_path
+        logical = date.fromisoformat(args.date) if args.date else None
+        result = run_task_path(args.db, args.data_dir, logical_date=logical, retries=args.retries, today=logical)
+        print(render_pipeline_result(result), end="")
+        print(f"Recorded as task-path pipeline run #{result.run_id} (logical date {result.logical_date})")
         return 0 if result.succeeded else 1
     if args.cmd == "report":
         if not Path(args.db).exists():

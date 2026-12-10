@@ -1823,6 +1823,383 @@ alone.
   or outcomes (its schema stays at version 1; the path is
   code-only and unverified in any case).
 
+## M24: batch replay preview (2026-12-02)
+
+### What was built: EXECUTED
+
+- `streaming.preview_batch_replay(log_dir, db_path, group,
+  limit=20)` plus `BatchReplayPreviewResult` /
+  `BatchReplayPreviewEntry`: the dry run for the M23 batch.
+  It examines the same unreplayed letters, in the same
+  oldest-first order and under the same limit, then stops:
+  nothing is published and nothing is recorded, so every
+  examined letter stays a candidate for the real batch. A
+  payload-valid letter is reported as `would_replay` with
+  the exact parsed payload a real batch would publish; a
+  letter needing corrections, or one that cannot be read
+  back from the broker, is reported as `would_skip` with
+  the same errors the real batch would carry.
+- Selection and preparation are shared with M23
+  (`_examine_batch_letters`, extracted in this milestone,
+  plus `_validated_batch_limit`), so the preview and the
+  real batch cannot drift on candidate order, validation,
+  or per-letter errors. Real batch behaviour is unchanged:
+  the M23 tests pass unmodified, and a preview-then-batch
+  test asserts the recorded replay payload equals the
+  previewed payload exactly.
+- API (version 0.19.0): `POST
+  /dead-letters/replay-batch/preview` (200; same body as
+  M23; an empty queue is a 200 empty preview). 422 when
+  the group is missing or the limit is not a positive
+  integer, 503 when no broker log directory is configured.
+- CLI: `dead-letter-replay-batch --dry-run` prints the
+  would-replay / would-skip report and exits 0 when a
+  preview is produced; `--json` prints the preview as
+  JSON with `dry_run` true. Exit 2 keeps the M23 meanings
+  (missing DB, bad limit).
+- Docs: README updated (M24 section, layout, test count).
+
+### Evidence: EXECUTED (`tests/test_m24.py`, 9 tests)
+
+- Mixed queue (state-failure sale + poison sale): preview
+  reports `examined=2 would_replay=1 would_skip=1`, the
+  would-replay entry carries the MED-009 payload, the
+  would-skip entry names the quantity error; broker lag
+  and per-partition end offsets identical before and
+  after, replay count 0, both letters still candidates,
+  and a second preview returns the identical report.
+- Preview then batch: the real batch replays the
+  previewed payload exactly (recorded `corrected_event`
+  equal), reports the same skip errors, and the next
+  consume applies it (MED-009 40 to 35 after stocking).
+- Limit caps the examined letters oldest first; an empty
+  queue is an empty preview; unreadable letters would
+  skip with the structural error and never abort the
+  preview; limit validation matches M23 (below 1 raises,
+  above 100 clamps).
+- API: empty queue returns 200 with `dry_run` true,
+  missing group and bad limits return 422, the mixed
+  preview returns both entries, `/dead-letter-replays`
+  stays empty after previews, and the real batch then
+  records a replay whose payload equals the preview's;
+  an app without a broker log dir returns 503.
+- CLI: empty queue exits 0; dry run prints the
+  would-replay / would-skip lines with the summary and
+  records nothing; `--json` parses with `dry_run` true;
+  a bad limit exits 2.
+- Live check beyond the tests: real CLI produce (stock +
+  unknown-SKU sale + poison sale) → consume (applied 1,
+  dlq 2) → stock MED-009 → consume (applied 1) → dry run
+  (`examined=2 would_replay=1 would_skip=1`) → dry run
+  `--json` (`dry_run` true) → `dead-letter-replays`
+  still empty → real batch (`replayed=1 skipped=1`) →
+  consume applied the replay → summary `total=2
+  applied=1`; a real uvicorn server served the preview
+  endpoint (200 with the remaining would-skip letter,
+  422 for a missing group), OpenAPI reported version
+  0.19.0 with the preview path present, and
+  `/dead-letter-replays` still held only replay #1 after
+  the preview.
+- **Tests: 233 passed** (224 previous, all still green,
+  plus 9 M24). No schema version change, so no
+  version-constant updates were needed in earlier tests.
+
+### Still NOT done (stated plainly)
+
+- The preview validates payloads, not apply-time state:
+  a would-replay event can still dead-letter again at
+  consume time (unknown SKU, negative stock), and the
+  preview does not predict that outcome.
+- Batch replay still accepts no corrections by design;
+  anything needing a fix stays a single replay (M13/M20),
+  previewable by id or oldest-first (M21/M22).
+- The Postgres store does not persist dead letters,
+  replays, or outcomes (its schema stays at version 1;
+  the path is code-only and unverified in any case).
+
+## M25: task-path pipeline-run recording (2026-12-04)
+
+### What was built: EXECUTED
+
+- `pharmaflow/task_run.py`: the shared recorder for runs
+  executed through the task callables the Airflow DAG
+  wires. `recorded_ingest_task` / `recorded_transform_task`
+  / `recorded_report_task` run the same task callables with
+  the same retries and record each outcome into one
+  task-path run row per logical date (`"source":
+  "task-path"` in the stored payload; no schema change,
+  still version 6). A retried task's latest outcome
+  replaces its earlier one in place; a failure is recorded
+  before the wrapper re-raises, so Airflow still marks the
+  task failed. The logical date resolves from the Airflow
+  context (`logical_date` or `ds`), an explicit argument,
+  or today.
+- The retry loop is shared:
+  `orchestration.execute_task_with_retries` now backs both
+  `run_daily` and the recorded wrappers, so both paths
+  retry identically (M3/M9 tests pass unmodified). A run
+  with no recorded outcomes no longer reads as succeeded
+  (an abandoned task-path row is not a green run).
+- `run_task_path` drives the three recorded wrappers in
+  DAG order as the local simulation of the Airflow path;
+  a failing task aborts the path with downstream tasks
+  recorded as skipped, exactly like `run_daily`. The DAG
+  file now wires the recorded wrappers; it remains wiring
+  only and is not claimed as executed.
+- API (version 0.20.0): `/pipeline-runs` responses carry
+  a `source` field (`"task-path"` or `"run-daily"`), and
+  the pipeline gauges on `/metrics` carry a matching
+  `source` label. CLI: `run-task-path` mirrors
+  `run-daily`; `pipeline-runs` shows the source.
+- Docs: README corrected (task-path runs are recorded;
+  test count 251).
+
+### Evidence: EXECUTED (`tests/test_m25.py`, 18 tests)
+
+- Retry loop: success first try, flaky-then-success
+  (attempts=2), exhaustion (attempts=retries+1, error
+  preserved).
+- Recorder: begin creates and reuses one row per logical
+  date; outcomes append and replace in place with
+  succeeded/failed_task recomputed; unknown run id
+  raises; schema version stays 6.
+- Wrappers: real ingest records its outcome and returns
+  the task result; a missing data dir records the failure
+  (attempts=2) and still raises FileNotFoundError;
+  Airflow-context dates (`ds`, `logical_date` datetime)
+  converge on one row.
+- `run_task_path`: full success records run #1 with all
+  three outcomes; a missing data dir aborts with
+  transform/report skipped and the failed run still
+  recorded; a transform-failure run followed by a fixed
+  re-run of the same date reuses the row and succeeds
+  with ingest already_imported; `run_daily` on the same
+  date appends a separate row and the two histories
+  coexist.
+- CLI/API/metrics: `run-task-path` exits 0 and prints
+  the task-path run id, exits 1 on failure;
+  `pipeline-runs` shows `source=task-path`; the API
+  serves the task-path run with its source and the
+  `source="task-path"` gauge; the source label is absent
+  when not requested (M9 form unchanged). The DAG module
+  imports without Airflow and wires the recorded
+  wrappers.
+- Live checks beyond the tests: real CLI `run-task-path`
+  on sample data succeeded and recorded run #1;
+  `pipeline-runs` showed `source=task-path`; a re-run of
+  the same date reused run #1 with ingest
+  already_imported, and its transform failure (DuckDB
+  view/table catalog error on re-running over an existing
+  warehouse file) was reproduced identically by
+  `run_daily` on a fresh database, so it is pre-existing
+  transform behaviour, not an M25 defect. A real uvicorn
+  server served `/pipeline-runs/latest` with
+  `source: task-path`, the `source="task-path"` gauge on
+  `/metrics`, and OpenAPI version 0.20.0.
+- **Tests: 251 passed** (233 previous, all still green,
+  plus 18 M25). One M9 assertion updated for the new
+  `source` label on `/metrics`. No schema version change.
+
+### Still NOT done (stated plainly)
+
+- No Airflow server run is claimed: there is no Airflow
+  in this environment, the DAG is wiring only, and the
+  task path is tested at the callable level plus the
+  local `run-task-path` simulation.
+- Re-running a completed pipeline against the same
+  warehouse file failed at transform in both paths
+  (pre-M26 behaviour, recorded here when found). **Fixed
+  in M26 below:** backfill re-runs of a completed date
+  now complete in both paths.
+- The Postgres store does not persist pipeline runs
+  (unchanged; its path is code-only and unverified).
+
+## M26: transform re-run idempotence (2026-12-07)
+
+### What was built: EXECUTED
+
+- `pharmaflow/transform.py`: the warehouse cleanup in
+  `run_transform` now drops each existing object by its
+  catalogued kind (`_drop_existing_objects`, one
+  `information_schema.tables` lookup per name, in
+  dependency order: `inventory_current` first, then the
+  `stg_*` views, then the raw tables). The old cleanup
+  issued a fixed `DROP TABLE` for every name, and DuckDB
+  raises a catalog error when `DROP TABLE` names a view
+  (`CatalogException: Existing object "stg_inventory"
+  is of type View, trying to drop type Table`), so the
+  second run of any completed date failed at transform
+  after 3 attempts and skipped the report in both
+  `run_daily` and the task path. The drop is driven by
+  the catalog, not by assumed kinds, so a warehouse
+  whose objects have the opposite kinds (a table where a
+  view is expected, or vice versa) rebuilds the same way.
+  No schema change, still version 6; no API change, so
+  the API stays at version 0.20.0.
+- Docs: README test count updated to 259.
+
+### Evidence: EXECUTED (`tests/test_m26.py`, 8 tests)
+
+- `run_transform` twice over the same persistent
+  warehouse file (store-backed and CSV-seed paths)
+  succeeds both times with identical model counts
+  (5/3/5) and all 8 schema tests passing; the rebuilt
+  warehouse still holds `stg_inventory` as a view and
+  `inventory_current` as a table.
+- A hand-built warehouse with swapped kinds
+  (`stg_inventory` as a table, `inventory_current` as
+  a view) rebuilds cleanly.
+- A run that fails the schema tests (duplicate SKU)
+  leaves models and raw tables behind, and the next run
+  with good data rebuilds cleanly; bad data still fails
+  on the first run and on the re-run alike (the fix
+  does not swallow real transform failures).
+- `run_daily` twice for the same date: both succeed,
+  second ingest is `already_imported` for both files,
+  inventory stays 5 SKUs / 3 sales, two pipeline-run
+  rows recorded, latest succeeded.
+- `run_task_path` twice for the same date: both
+  succeed, one task-path row per logical date (same
+  `run_id`), inventory unchanged.
+- CLI `run-daily` twice: exit 0 both times, runs #1
+  and #2 both recorded as succeeded.
+- Live check beyond the tests: real CLI `run-daily`
+  twice then `run-task-path` twice on one database
+  (runs #1/#2 run-daily, #3 task-path, all succeeded;
+  the task-path re-run reused row #3); a real uvicorn
+  server served `/pipeline-runs/latest` (run #3,
+  task-path, succeeded, ingest already_imported),
+  `/metrics` (`pharmaflow_pipeline_succeeded{
+  logical_date="2026-12-07",source="task-path"} 1`,
+  `pharmaflow_pipeline_runs_total 3`), and OpenAPI
+  version 0.20.0.
+- **Tests: 259 passed** (251 previous, all still green,
+  plus 8 M26). No schema version change, no API version
+  change.
+
+### Still NOT done (stated plainly)
+
+- The warehouse file is rebuilt from scratch on every
+  run (full drop + rebuild); no incremental transform
+  is claimed or needed at this scale.
+- No Airflow server run is claimed (unchanged).
+- The Postgres store does not persist pipeline runs
+  (unchanged; its path is code-only and unverified).
+- The `pipeline_runs` table grows without bound: every
+  completed run appends, including same-date re-runs and
+  both recording paths. **Superseded by M27 below:**
+  old runs can now be pruned while always keeping the
+  latest run per source.
+
+## M27: pipeline-run retention (2026-12-09)
+
+### What was built: EXECUTED
+
+- `pharmaflow/sqlite_store.py`: `prune_pipeline_runs(
+  keep_per_source=10, dry_run=False)` keeps the newest
+  `keep_per_source` rows of each source and deletes the
+  rest in one `DELETE ... WHERE id IN (...)`. The source
+  is read from each row's stored payload (`"source":
+  "task-path"` for M25 rows; M9 rows carry no marker
+  and default to `"run-daily"`, the same default the
+  API listing uses). The latest run of every source is
+  kept by construction: `keep_per_source` below 1 raises
+  `ValueError` and above 100 clamps to 100 (the same
+  limit rule the M23/M24 batch uses), so a prune can
+  never remove the run `/pipeline-runs/latest` serves
+  or the gauges on `/metrics` are labelled with. A
+  pruned task-path row for an old logical date means a
+  later re-run of that date starts a fresh row
+  (`find_task_path_run_id` finds nothing) instead of
+  reusing the pruned one. With `dry_run` set, nothing
+  is deleted and the report describes what a real prune
+  would do. The report carries `keep_per_source` /
+  `dry_run` / `pruned` / `kept` plus per-source `kept` /
+  `pruned` / `pruned_ids` (newest-first, like the
+  listings). No schema change, still version 6.
+- API (version 0.21.0): `POST /pipeline-runs/prune`
+  (200; body `{"keep_per_source": 10, "dry_run": false}`,
+  both optional; an empty body prunes with the default
+  keep of 10). 422 when `keep_per_source` is not a
+  positive integer or `dry_run` is not a boolean.
+  `pharmaflow_pipeline_runs_total` on `/metrics` drops
+  to the kept count because it derives from
+  `count_pipeline_runs`.
+- CLI: `pipeline-runs-prune --db <file>
+  [--keep-per-source N] [--dry-run] [--json]` prints
+  the prune report (human lines per source with pruned
+  ids, or the report as JSON); `--dry-run` prints
+  "Would prune" and deletes nothing. Exit 2 on a
+  missing DB or a non-positive keep.
+- Docs: `docs/OBSERVABILITY.md` gained a retention
+  section; README updated (M27 section, layout, test
+  count).
+
+### Evidence: EXECUTED (`tests/test_m27.py`, 10 tests)
+
+- Store: empty store prunes nothing; 5 run-daily runs
+  pruned to the newest 2 (pruned ids 3, 2, 1, kept 5,
+  4); two sources pruned to 1 each (latest per source
+  kept, listing `[5, 3]`); dry run reports the same
+  numbers twice and deletes nothing; keep 0 / -1 /
+  non-integer / boolean raise `ValueError` and delete
+  nothing; keep 500 clamps to 100.
+- Real runs, both paths: `run_daily` twice plus
+  `run_task_path` once on the sample data, prune
+  keep=1 leaves the task-path run and the newer
+  run-daily run, latest is the task-path run, and a
+  further recorded run takes id 4 with the count back
+  to 3.
+- API: prune 200 with the report, listing `[3, 2]`
+  with sources task-path then run-daily, latest still
+  run #3, `/metrics` carries
+  `pharmaflow_pipeline_runs_total 2` and the
+  `source="task-path"` gauge, and a second app
+  instance on the same DB serves the pruned history;
+  bad keeps and a non-boolean dry run are 422 and
+  delete nothing; an empty body prunes with the
+  default keep.
+- CLI: dry run prints `Would prune 1 pipeline run(s)`
+  with `run-daily: kept 1, pruned 1 (#1)` and deletes
+  nothing; the real `--json` prune reports pruned ids
+  `[1]` and the listing afterwards is `[3, 2]`; a
+  missing DB and keep 0 exit 2.
+- Live check beyond the tests: real CLI `run-daily`
+  twice then `run-task-path` on one database (runs
+  #1/#2 run-daily, #3 task-path, all succeeded);
+  `pipeline-runs-prune --dry-run --keep-per-source 1`
+  reported `Would prune 1` (`run-daily: kept 1,
+  pruned 1 (#1)`); the real prune deleted #1 and the
+  listing showed `[3, 2]`; a real uvicorn server
+  served `/pipeline-runs` (`[(3, 'task-path'), (2,
+  'run-daily')]`), `/pipeline-runs/latest` (run #3,
+  task-path, succeeded), `/metrics`
+  (`pharmaflow_pipeline_runs_total 2`,
+  `pharmaflow_pipeline_succeeded{...,source="task-path"} 1`),
+  OpenAPI version 0.21.0, a POST prune dry run
+  (`pruned 0, kept 2`), and a POST prune with keep 0
+  returned 422.
+- **Tests: 269 passed** (259 previous, all still green,
+  plus 10 M27). One M25 assertion updated for the new
+  API version (0.20.0 to 0.21.0); no behaviour changed,
+  only the version constant. No schema version change.
+
+### Still NOT done (stated plainly)
+
+- Retention covers the `pipeline_runs` table only.
+  The other append-only histories
+  (`stream_consumption_runs`, `dead_letters`,
+  `dead_letter_replays`,
+  `dead_letter_replay_outcomes`) still grow without
+  bound; the same per-group keep-newest policy would
+  apply to them, starting with stream consumption.
+  **M28 candidate below.**
+- A prune deletes history permanently: there is no
+  archive/export step, so an operator who wants the
+  old rows should copy the database file first.
+- The Postgres store does not persist pipeline runs
+  (unchanged; its path is code-only and unverified).
+
 ## Acceptance check (foundation slice)
 
 - [x] Valid import persists inventory by SKU
@@ -2138,7 +2515,67 @@ alone.
   is shared with M21 (`_build_preview`) on the same
   `_prepare_replay` path. No schema change, still version 6;
   214 tests green. There is still no batch replay — that is
-  the M23 candidate below.
+  M23 below.
+- **M23: Batch replay of payload-valid letters (done,
+  2026-11-30):** the no-judgment queue sweep
+  (`dead-letter-replay-batch` CLI with `--json`, `POST
+  /dead-letters/replay-batch`, API 0.18.0): examines a group's
+  unreplayed letters oldest first (same `not_replayed`
+  classification and order as M20, via the new
+  `unreplayed_dead_letters` store query), capped at a limit on
+  letters examined (default 20, clamped to 100), and
+  re-publishes each whose payload already passes the M22
+  preview test with no corrections, through the same publish
+  and recording path as M13. Letters needing corrections are
+  skipped and reported with their validation errors; a letter
+  that cannot be read back from the broker is skipped with
+  that error, so one bad letter never aborts the batch. No
+  corrections accepted; an empty queue is an empty report, not
+  an error. No schema change, still version 6; 224 tests
+  green. The batch still cannot apply corrections — that stays
+  a single replay by design.
+- **M24: Batch replay preview (done, 2026-12-02):** the dry
+  run for M23 (`dead-letter-replay-batch --dry-run`, `POST
+  /dead-letters/replay-batch/preview`, API 0.19.0): examines
+  the same unreplayed letters in the same order under the
+  same limit through a shared examination path
+  (`_examine_batch_letters`), and reports each as
+  `would_replay` (with the exact payload a real batch would
+  publish) or `would_skip` (with the same errors), publishing
+  and recording nothing. No schema change, still version 6;
+  233 tests green.
+- **M25: Task-path pipeline-run recording (done, 2026-12-04):**
+  runs executed through the Airflow-wired task wrappers are
+  recorded into one task-path run row per logical date
+  (`run-task-path` CLI, API 0.20.0 with a `source` field
+  and gauge label), so Airflow-executed runs are visible in
+  the same history `run_daily` appends to; tested at the
+  callable level, no Airflow server run claimed. No schema
+  change, still version 6; 251 tests green.
+- **M26: Transform re-run idempotence (done,
+  2026-12-07):** the warehouse cleanup in
+  `run_transform` drops each existing object by its
+  catalogued kind (one `information_schema.tables`
+  lookup per name, dependency order), so re-running a
+  completed pipeline over the same warehouse file
+  succeeds in both `run_daily` and the task path
+  instead of failing at transform with a DuckDB
+  view/table catalog error; a warehouse with swapped
+  view/table kinds rebuilds the same way, and bad data
+  still fails on the re-run. No schema change, still
+  version 6; no API change, still version 0.20.0; 259
+  tests green.
+- **M27: Pipeline-run retention (done,
+  2026-12-09):** `prune_pipeline_runs` keeps the
+  newest `keep_per_source` runs of each source
+  (`run-daily` / `task-path`, default 10, max 100)
+  and deletes the rest, exposed through the
+  `pipeline-runs-prune` CLI (with `--dry-run`) and
+  `POST /pipeline-runs/prune` (API 0.21.0); the latest
+  run of every source is kept by construction, so the
+  prune can never remove the run `/pipeline-runs/latest`
+  serves or the `/metrics` gauges are labelled with.
+  No schema change, still version 6; 269 tests green.
 
 ## Next actionable task
 
@@ -2150,15 +2587,34 @@ scenarios against `PostgresStore`; (2) real Redpanda: the
 runs — the workflow file is still absent from the public branch
 (verified 2026-10-28; the GitHub App lacks workflows permission, so
 it needs a permission grant or a web-UI upload by Franklin). M8
-through M14 are already on GitHub (remote head af61a4ec, verified
-2026-11-09); M15, M16, M17, M18, M19, M20, M21, and M22 are the next
-push (attempted 2026-11-13, 2026-11-16, 2026-11-18, four times
-2026-11-20, three times 2026-11-23, three times 2026-11-25, and
-three times 2026-11-27 — each attempt died on a service restart
-with no approval card pending; see PORTFOLIO_STATUS.md session
-2026-11-27).
-(b) recording runs executed under Airflow (DAG wires task callables,
-not `run_daily`) is future work, not claimed.
+through M22 are on GitHub (remote head 968e497a, pushed
+2026-11-28 in a live turn after the detached-run attempts of
+2026-11-13 through 2026-11-27 died on service restarts; see
+PORTFOLIO_STATUS.md). M23+M24+M25+M26 are the next push (M23 was
+attempted three times 2026-11-30 and M23+M24 three times
+2026-12-02; each attempt died on a service restart with
+the remote head re-verified still 968e497a after each and
+no approval card pending, so the push needs a live turn).
+On 2026-12-04 the M23+M24+M25 push could not be attempted:
+the pre-push remote-head verification died on three
+service restarts before returning, so the remote head is
+unverified this session (last confirmed 968e497a on
+2026-11-28) and the sync record is unchanged; the push
+still needs a live turn. On 2026-12-07 the M23+M24+M25+M26
+push was attempted three times (84 files, manifest
+pharmaflow-manifest-2026-12-07.bin): the remote head was
+re-verified at 968e497a and three unchanged files
+spot-checked by blob SHA with no divergence, but two
+foreground attempts died on service restarts and a
+backgrounded third attempt reached an approval card
+(connector-attempt-b8e93d35c51df6565805bb1edee038efd6e43bdf713752c20560011e2274049a)
+that stayed ungranted in the detached run; the remote head
+was re-verified still 968e497a afterwards and the sync
+record is unchanged. The push still needs a live turn.
+(b) **M25 done (2026-12-04):** task-path pipeline-run
+recording (see STATUS.md M25 section); an actual Airflow
+server run remains unclaimed (no Airflow in this
+environment).
 (c) **M16 done (2026-11-13):** replay status on the
 dead-letter listing (see STATUS.md M16 section).
 (d) **M17 done (2026-11-16):** replay outcome on the
@@ -2170,7 +2626,12 @@ STATUS.md M19 section).
 (g) **M20 done (2026-11-23):** oldest-first replay (see STATUS.md M20 section).
 (h) **M21 done (2026-11-25):** oldest-first replay preview (see STATUS.md M21 section).
 (i) **M22 done (2026-11-27):** replay preview by record id (see STATUS.md M22 section).
-(j) **M23 candidate — batch replay of payload-valid letters:** replay a group's unreplayed letters whose payloads already parse (state failures, e.g. sales for SKUs stocked since they dead-lettered) in oldest-first order up to a limit, reporting each letter's replay result; letters needing corrections are skipped and reported, not replayed. Builds on the M22 preview (`valid` with no corrections) as the selection test.
+(j) **M23 done (2026-11-30):** batch replay of payload-valid letters (see STATUS.md M23 section).
+(k) **M24 done (2026-12-02):** batch replay preview (see STATUS.md M24 section).
+(l) **M25 done (2026-12-04):** task-path pipeline-run recording (see STATUS.md M25 section).
+(m) **M26 done (2026-12-07):** transform re-run idempotence (see STATUS.md M26 section); backfill re-runs of a completed date now complete in both paths.
+(n) **M27 done (2026-12-09):** pipeline-run retention (see STATUS.md M27 section); old runs prune per source while the latest run per source is always kept.
+(o) **M28 candidate — stream-consumption retention:** the `stream_consumption_runs` table grows without bound like `pipeline_runs` did; apply the same keep-newest policy per consumer group, exposed via CLI + API, with tests.
 (Done in M19: dead-letter queue aging. Done in M18: dead-letter queue summary. Done in M15: outcome status on the replay listing. Done in M14:
 replay outcome linkage. Done in M13: dead-letter replay. Done in M12: durable dead-letter history. Done in M11: durable
 stream-consumption history. Done in M10:

@@ -1452,3 +1452,322 @@ def preview_dead_letter_replay(
         store.close()
     letter = prepared["letter"]
     return _build_preview(letter, prepared, group or letter.group)
+
+
+@dataclass
+class BatchReplayEntry:
+    """One letter's outcome in a batch replay (M23).
+
+    ``status`` is ``"replayed"`` when the letter's payload
+    already parsed and the batch re-published it unchanged
+    (``replay_id``, ``partition``, and ``offset`` name the
+    recorded replay), or ``"skipped"`` when it did not
+    (``errors`` says why: the validation errors a correction
+    would have to fix, or the structural problem that stopped
+    the letter being read back at all). A skipped letter is
+    untouched: nothing published, nothing recorded, so it stays
+    the candidate for a corrected single replay.
+    """
+
+    dead_letter_id: int
+    event_id: str
+    status: str
+    replay_id: int | None = None
+    partition: int | None = None
+    offset: int | None = None
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dead_letter_id": self.dead_letter_id,
+            "event_id": self.event_id,
+            "status": self.status,
+            "replay_id": self.replay_id,
+            "partition": self.partition,
+            "offset": self.offset,
+            "errors": list(self.errors),
+        }
+
+
+@dataclass
+class BatchReplayResult:
+    """The report of one batch replay run (M23).
+
+    ``entries`` covers every unreplayed letter the run examined,
+    oldest first; ``examined`` is its length, ``replayed`` and
+    ``skipped`` count the two outcomes. ``limit`` is the cap the
+    run applied to how many letters it examined, so a caller can
+    tell a drained queue (``examined < limit``) from a capped
+    one. A group with no unreplayed letter is an empty result,
+    not an error: batch replay of an empty queue is a no-op.
+    """
+
+    group: str
+    limit: int
+    entries: list[BatchReplayEntry]
+
+    @property
+    def examined(self) -> int:
+        return len(self.entries)
+
+    @property
+    def replayed(self) -> int:
+        return sum(1 for e in self.entries if e.status == "replayed")
+
+    @property
+    def skipped(self) -> int:
+        return sum(1 for e in self.entries if e.status == "skipped")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group": self.group,
+            "limit": self.limit,
+            "examined": self.examined,
+            "replayed": self.replayed,
+            "skipped": self.skipped,
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+@dataclass
+class BatchReplayPreviewEntry:
+    """One letter's outcome in a batch replay preview (M24).
+
+    ``status`` is ``"would_replay"`` when a real batch would
+    re-publish the letter unchanged (``corrected_event`` is
+    the exact parsed payload it would publish), or
+    ``"would_skip"`` when it would not (``errors`` carries the
+    same validation or structural errors the real batch would
+    report). A preview entry records no replay and names no
+    broker coordinates, because nothing was published.
+    """
+
+    dead_letter_id: int
+    event_id: str
+    status: str
+    corrected_event: dict[str, Any] | None = None
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dead_letter_id": self.dead_letter_id,
+            "event_id": self.event_id,
+            "status": self.status,
+            "corrected_event": (dict(self.corrected_event)
+                                if self.corrected_event is not None
+                                else None),
+            "errors": list(self.errors),
+        }
+
+
+@dataclass
+class BatchReplayPreviewResult:
+    """The report of one batch replay preview (M24).
+
+    It mirrors :class:`BatchReplayResult`: the same group,
+    limit, oldest-first entries, and drained-versus-capped
+    reading. The counts are deliberately named
+    ``would_replay`` and ``would_skip`` rather than
+    ``replayed`` and ``skipped``: a preview publishes nothing
+    and records nothing, so every examined letter remains a
+    candidate for the real batch that follows.
+    """
+
+    group: str
+    limit: int
+    entries: list[BatchReplayPreviewEntry]
+
+    @property
+    def examined(self) -> int:
+        return len(self.entries)
+
+    @property
+    def would_replay(self) -> int:
+        return sum(1 for e in self.entries
+                   if e.status == "would_replay")
+
+    @property
+    def would_skip(self) -> int:
+        return sum(1 for e in self.entries
+                   if e.status == "would_skip")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": True,
+            "group": self.group,
+            "limit": self.limit,
+            "examined": self.examined,
+            "would_replay": self.would_replay,
+            "would_skip": self.would_skip,
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+def _validated_batch_limit(limit: int) -> int:
+    """Validate and clamp a batch replay limit (M23/M24)."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    return min(limit, 100)
+
+
+def _examine_batch_letters(
+        broker: FileLogBroker, store, group: str,
+        limit: int) -> list[dict[str, Any]]:
+    """Select and prepare the letters a batch would examine.
+
+    Shared by the M23 batch and the M24 preview so selection,
+    order, validation, and per-letter errors cannot drift
+    between the dry run and the real run. Each result carries
+    the recorded ``letter``, the parsed ``event`` when the
+    payload already passes with no corrections, and the
+    ``errors`` that would make the batch skip it. Preparing a
+    letter only reads the broker and store; publishing and
+    recording stay with the real batch.
+    """
+    examined: list[dict[str, Any]] = []
+    for letter in store.unreplayed_dead_letters(group, limit=limit):
+        try:
+            prepared = _prepare_replay(broker, store,
+                                       letter.record_id, None)
+        except ValueError as exc:
+            examined.append({
+                "letter": letter,
+                "event": None,
+                "errors": [str(exc)],
+            })
+            continue
+        if prepared["validation_errors"]:
+            examined.append({
+                "letter": letter,
+                "event": None,
+                "errors": list(prepared["validation_errors"]),
+            })
+            continue
+        examined.append({
+            "letter": letter,
+            "event": prepared["event"],
+            "errors": [],
+        })
+    return examined
+
+
+def preview_batch_replay(
+        log_dir: str | Path, db_path: str | Path, group: str,
+        limit: int = 20) -> BatchReplayPreviewResult:
+    """Preview a batch replay without publishing anything (M24).
+
+    The dry run for :func:`replay_valid_dead_letters`: it
+    examines the same unreplayed letters, in the same
+    oldest-first order and under the same limit, through the
+    same preparation path, then stops. A payload-valid letter
+    is reported as ``would_replay`` with the exact parsed
+    payload a real batch would publish; a letter needing
+    corrections, or one that cannot be read back from the
+    broker, is reported as ``would_skip`` with the same
+    errors the real batch would carry. Nothing is published
+    and nothing is recorded, so a following real batch sees
+    the same candidates and replays the previewed payloads.
+    ``limit`` below 1 raises :class:`ValueError`; above 100
+    it is clamped to 100, like the real batch.
+    """
+    from .sqlite_store import SqliteStore
+    limit = _validated_batch_limit(limit)
+    broker = FileLogBroker(log_dir)
+    store = SqliteStore(db_path)
+    try:
+        examined = _examine_batch_letters(broker, store, group, limit)
+    finally:
+        store.close()
+    entries: list[BatchReplayPreviewEntry] = []
+    for item in examined:
+        letter = item["letter"]
+        event = item["event"]
+        if event is None:
+            entries.append(BatchReplayPreviewEntry(
+                dead_letter_id=letter.record_id,
+                event_id=letter.event_id,
+                status="would_skip",
+                errors=list(item["errors"]),
+            ))
+        else:
+            entries.append(BatchReplayPreviewEntry(
+                dead_letter_id=letter.record_id,
+                event_id=event.event_id,
+                status="would_replay",
+                corrected_event=event.to_dict(),
+            ))
+    return BatchReplayPreviewResult(
+        group=group, limit=limit, entries=entries)
+
+
+def replay_valid_dead_letters(
+        log_dir: str | Path, db_path: str | Path, group: str,
+        limit: int = 20) -> BatchReplayResult:
+    """Replay a group's payload-valid unreplayed letters (M23).
+
+    The batch form of the M20 oldest-first replay, for the
+    common cleanup after a state fix lands (a SKU stocked, a
+    product renamed): it examines the group's unreplayed dead
+    letters oldest first (the same ``not_replayed``
+    classification and order as M20, capped at ``limit``
+    letters examined) and re-publishes each one whose payload
+    already passes the M22 preview test with no corrections —
+    a state failure whose cause is gone. Letters whose payloads
+    still fail validation need corrections only an operator can
+    supply, so they are skipped and reported with their
+    validation errors, not replayed; a letter that cannot even
+    be read back from the broker (missing record, event-id
+    mismatch) is likewise skipped with that error, so one bad
+    letter never aborts the batch.
+
+    Each replayed letter goes through the same publish and
+    recording path as :func:`replay_dead_letter` (validated
+    publish, ``dead_letter_replays`` row, outcome decided by
+    the next consume run), so a letter whose state failure
+    persists simply dead-letters again as a new row. ``limit``
+    below 1 raises :class:`ValueError`; above 100 it is
+    clamped to 100, like the listings. No corrections are
+    accepted: batch replay is deliberately the no-judgment
+    sweep, and anything needing a fix stays a single replay.
+    """
+    from .sqlite_store import SqliteStore
+    limit = _validated_batch_limit(limit)
+    broker = FileLogBroker(log_dir)
+    store = SqliteStore(db_path)
+    entries: list[BatchReplayEntry] = []
+    try:
+        for item in _examine_batch_letters(broker, store, group, limit):
+            letter = item["letter"]
+            event = item["event"]
+            if event is None:
+                entries.append(BatchReplayEntry(
+                    dead_letter_id=letter.record_id,
+                    event_id=letter.event_id,
+                    status="skipped",
+                    errors=list(item["errors"]),
+                ))
+                continue
+            partition, offset = EventProducer(
+                broker, topic=letter.topic).publish(event)
+            replay = DeadLetterReplay(
+                dead_letter_id=letter.record_id,
+                group=group,
+                event_id=event.event_id,
+                topic=letter.topic,
+                partition=partition,
+                offset=offset,
+                corrected_event=event.to_dict(),
+                replayed_at=_now(),
+            )
+            replay.replay_id = store.record_dead_letter_replay(replay)
+            entries.append(BatchReplayEntry(
+                dead_letter_id=letter.record_id,
+                event_id=event.event_id,
+                status="replayed",
+                replay_id=replay.replay_id,
+                partition=partition,
+                offset=offset,
+            ))
+    finally:
+        store.close()
+    return BatchReplayResult(group=group, limit=limit, entries=entries)

@@ -43,7 +43,7 @@ analytics and the daily pipeline:
 #   Ingest, transform, and report all succeed. The run is recorded; list it with:
 .venv/bin/python -m pharmaflow pipeline-runs --db pharmaflow.db
 .venv/bin/python -m pytest -q
-#   76 passed
+#   259 passed
 ```
 
 Serve the same store over HTTP:
@@ -65,10 +65,10 @@ The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | Component | Status | Evidence |
 |---|---|---|
-| CSV ingestion, validation, quarantine, reconciliation, alerts | Verified locally | 202 pytest tests pass; CLI runs above |
+| CSV ingestion, validation, quarantine, reconciliation, alerts | Verified locally | 269 pytest tests pass; CLI runs above |
 | SQLite persistence and idempotency | Verified locally | Tests plus two-process CLI runs in STATUS.md |
 | DuckDB analytics and dbt transforms | Verified locally | Hand-checked figures; `dbt seed/run/test` green (PASS=2/3/8), re-run 2026-10-28 |
-| Daily pipeline runner and run history | Verified locally | `run-daily` records every run in SQLite (schema v2); API and CLI serve the history |
+| Daily pipeline runner and run history | Verified locally | `run-daily` and `run-task-path` record runs in SQLite (schema v2); API and CLI serve the history, task-path rows marked `source=task-path` |
 | Event streaming on the file-log broker | Verified locally | Crash and redelivery tests pass; lag and DLQ gauges served from broker offsets; dead-letter history recorded in SQLite (M12) |
 | FastAPI serving | Verified locally | Live uvicorn run plus 9 TestClient tests |
 | Real Kafka/Redpanda broker | Not run | Adapter, compose service, and runbook are preparation only |
@@ -290,8 +290,10 @@ date, and sets `result.run_id`. History is served by `GET
 /pipeline-runs/latest` (404 when no run exists), the
 `pipeline-runs` CLI, and logical-date-labelled pipeline gauges on
 `/metrics` plus `pharmaflow_pipeline_runs_total`. Runs executed
-under Airflow are not recorded, because the DAG wires the
-individual task callables rather than `run_daily`. The Postgres
+through the DAG's recorded task wrappers (M25) are recorded
+into the same history, one row per logical date marked
+`source=task-path`; `run-task-path` drives the same wrappers
+locally. No Airflow server run is claimed. The Postgres
 store does not persist runs.
 
 ### Durable stream-consumption history (M11)
@@ -528,6 +530,69 @@ candidate selection: a letter that already has a replay can
 still be previewed by id. An unknown id is exit 2 on the
 CLI and 404 on the API.
 
+### Batch replay of payload-valid letters (M23)
+
+No schema change (still version 6). `dead-letter-replay-batch`
+(CLI, `--json` for structured output) and `POST
+/dead-letters/replay-batch` (API 0.18.0) sweep a group's
+unreplayed dead letters oldest first, up to a limit on how
+many are examined (default 20, max 100), and re-publish each
+whose payload already passes validation with no corrections:
+the state failures a fix has since resolved. Letters needing
+corrections are skipped and reported with their validation
+errors, not replayed, and a letter that cannot be read back
+from the broker is skipped with that error, so one bad letter
+never aborts the batch. Each replayed letter goes through the
+same publish and recording path as a single replay. An empty
+queue is an empty report, not an error.
+
+### Batch replay preview (M24)
+
+No schema change (still version 6). `dead-letter-replay-batch
+--dry-run` (CLI, `--json` for structured output) and `POST
+/dead-letters/replay-batch/preview` (API 0.19.0) are the dry
+run for M23: same letter selection, same oldest-first order,
+same limit, same validation through a shared examination
+path, then nothing is published and nothing is recorded. A
+payload-valid letter is reported as `would_replay` with the
+exact payload a real batch would publish; a letter needing
+corrections, or one that cannot be read back from the
+broker, is reported as `would_skip` with the same errors the
+real batch would carry. Every examined letter stays a batch
+candidate, so a following real batch replays the previewed
+payloads. An empty queue is an empty preview, not an error.
+
+### Transform re-run idempotence (M26)
+
+No schema change (still version 6), no API change (still
+0.20.0). Re-running a completed pipeline over the same
+warehouse file now succeeds in both `run_daily` and the
+task path: the transform drops each existing warehouse
+object by its catalogued kind before rebuilding, instead
+of issuing a fixed `DROP TABLE` that DuckDB rejects when
+the object is a view. A backfill re-run of a completed
+date completes with identical model counts, and bad data
+still fails the schema tests on the re-run.
+
+### Pipeline-run retention (M27)
+
+No schema change (still version 6), API 0.21.0. The
+`pipeline_runs` table grows without bound, so retention
+is now a per-source count: `pipeline-runs-prune` (CLI)
+and `POST /pipeline-runs/prune` (API) keep the newest
+`keep_per_source` runs of each source (`run-daily` and
+`task-path`, default 10, max 100) and delete the rest,
+returning a report with per-source kept/pruned counts
+and pruned ids. The latest run of every source is kept
+by construction, so the prune can never remove the run
+`/pipeline-runs/latest` serves or the gauges on
+`/metrics` are labelled with; `pharmaflow_pipeline_runs_total`
+drops to the kept count. A `--dry-run` flag (and
+`"dry_run": true` in the API body) reports what would
+be pruned without deleting anything. A `keep_per_source`
+that is not a positive integer is a 422 on the API and
+an exit-2 error on the CLI.
+
 ## Layout
 
 ```text
@@ -541,10 +606,10 @@ api/            FastAPI serving layer (M5: SQLite-backed via PHARMAFLOW_DB, veri
                 pipeline-runs endpoints added in M9; stream-consumption endpoints added in M11;
                 dead-letters endpoints added in M12; dead-letter replay endpoints added in M13;
                 replay-outcome endpoints added in M14; replay status on the listing in M15;
-                replay status on the dead-letter listing in M16; replay outcome on the dead-letter listing in M17; dead-letter queue summary in M18; queue aging in M19; oldest-first replay in M20; oldest-first replay preview in M21; replay preview by record id in M22)
+                replay status on the dead-letter listing in M16; replay outcome on the dead-letter listing in M17; dead-letter queue summary in M18; queue aging in M19; oldest-first replay in M20; oldest-first replay preview in M21; replay preview by record id in M22; batch replay in M23; batch replay preview in M24; pipeline-run retention in M27)
 benchmarks/     run_benchmarks.py and RESULTS.md with documented conditions (M6, M7, reproduction run)
 sample_data/    synthetic CSVs, including deliberately bad and duplicate rows; stream_events.jsonl (M4)
-tests/          pytest suite, 214 tests through M22
+tests/          pytest suite, 269 tests through M27
 db/             SQL migrations: 001 initial schema, Postgres dialect (M2, not run locally)
 dbt/            transformation project, executed in M3 (seed, run, and test green on DuckDB)
 airflow/        daily DAG: wiring only; task logic in pharmaflow/orchestration.py (M3, DAG not run)

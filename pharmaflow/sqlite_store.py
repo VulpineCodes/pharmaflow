@@ -71,6 +71,19 @@ Behaviour matches the in-memory ``PharmaStore``:
   the group's oldest recorded dead letter with no replay for its
   own group yet, so an operator can work the queue in age order
   without looking up a record id first.
+* task-path runs (M25): ``find_task_path_run_id`` /
+  ``get_pipeline_run`` / ``update_pipeline_run`` let the
+  Airflow-wired task wrappers record into one ``pipeline_runs`` row
+  per logical date (marked ``"source": "task-path"`` in the stored
+  payload; no schema change, still version 6), so runs executed
+  task-by-task are visible in the same history ``run_daily``
+  appends to.
+* pipeline-run retention (M27): ``prune_pipeline_runs`` deletes
+  all but the newest ``keep_per_source`` rows of each source
+  (``"run-daily"`` / ``"task-path"``), so the unbounded
+  ``pipeline_runs`` history can be trimmed without ever removing
+  the latest run of a source; a dry run reports what would be
+  pruned without deleting anything.
 
 Each mutation is committed immediately. That is deliberate: a process that
 dies mid-file has already durably recorded the rows it processed, and the
@@ -250,7 +263,11 @@ class StoredPipelineRun:
 
     @property
     def succeeded(self) -> bool:
-        return all(o.get("status") == "success" for o in self.result_dict.get("outcomes", []))
+        # No outcomes means no task completed: an abandoned task-path
+        # row (M25), not a green run.
+        outcomes = self.result_dict.get("outcomes", [])
+        return bool(outcomes) and all(
+            o.get("status") == "success" for o in outcomes)
 
     @property
     def failed_task(self) -> str | None:
@@ -581,6 +598,70 @@ class SqliteStore:
         row = self._conn.execute("SELECT COUNT(*) AS n FROM pipeline_runs").fetchone()
         return int(row["n"])
 
+    # --- task-path runs (M25) ---------------------------------------------
+    def find_task_path_run_id(self, logical_date: date) -> int | None:
+        """Newest task-path run row for a logical date, or ``None``.
+
+        Task-path rows are the ``pipeline_runs`` rows whose stored
+        payload carries ``"source": "task-path"`` (M25); ``run_daily``
+        rows (M9) carry no ``source`` key and are never matched. The
+        newest row wins, so a re-run of the same dag run reuses one
+        history entry instead of appending another.
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM pipeline_runs WHERE logical_date = ? ORDER BY id DESC",
+            (logical_date.isoformat(),),
+        ).fetchall()
+        for r in rows:
+            try:
+                payload = json.loads(r["result_json"])
+            except (ValueError, TypeError):
+                continue
+            if payload.get("source") == "task-path":
+                return int(r["id"])
+        return None
+
+    def get_pipeline_run(self, run_id: int) -> StoredPipelineRun | None:
+        """One stored run by id, or ``None`` if it does not exist."""
+        row = self._conn.execute(
+            "SELECT * FROM pipeline_runs WHERE id = ?", (int(run_id),)
+        ).fetchone()
+        return self._stored_run_from_row(row) if row is not None else None
+
+    def update_pipeline_run(self, run_id: int, result_dict: dict) -> None:
+        """Replace a stored run's payload, recomputing its columns.
+
+        Used by the task-path recorder (M25): a run row is created
+        empty by the first task and updated as each task records its
+        outcome. ``succeeded`` / ``failed_task`` are derived from the
+        payload's outcomes, exactly as ``record_pipeline_run`` derives
+        them on insert, so the row's columns can never disagree with
+        its payload. Raises ``KeyError`` for an unknown run id.
+        """
+        outcomes = result_dict.get("outcomes", [])
+        succeeded = 1 if outcomes and all(
+            o.get("status") == "success" for o in outcomes) else 0
+        failed_task = next(
+            (o.get("name") for o in outcomes if o.get("status") == "failed"), None
+        )
+        cur = self._conn.execute(
+            """
+            UPDATE pipeline_runs
+            SET succeeded = ?, failed_task = ?, recorded_at = ?, result_json = ?
+            WHERE id = ?
+            """,
+            (
+                succeeded,
+                failed_task,
+                _now(),
+                json.dumps(result_dict, default=str, sort_keys=True),
+                int(run_id),
+            ),
+        )
+        self._conn.commit()
+        if cur.rowcount == 0:
+            raise KeyError(f"no pipeline run with id {run_id}")
+
     def latest_pipeline_run(self) -> StoredPipelineRun | None:
         """The most recently recorded run, or ``None`` if no run exists."""
         rows = self.list_pipeline_runs(limit=1)
@@ -602,6 +683,75 @@ class SqliteStore:
             recorded_at=r["recorded_at"],
             result_dict=json.loads(r["result_json"]),
         )
+
+    # --- pipeline-run retention (M27) --------------------------------------
+    def prune_pipeline_runs(self, keep_per_source: int = 10,
+                            dry_run: bool = False) -> dict:
+        """Prune old pipeline runs, keeping the newest ``keep_per_source`` per source.
+
+        The ``pipeline_runs`` table grows without bound (every completed
+        run appends, M9, including same-date re-runs and both recording
+        paths, M25), so retention is a per-source count: the newest
+        ``keep_per_source`` rows of each source (``"run-daily"`` for
+        M9 rows, which carry no marker, and ``"task-path"`` for M25
+        rows) are kept and the rest are deleted. The latest run of
+        every source is kept by construction — ``keep_per_source``
+        below 1 raises ``ValueError`` and above 100 clamps to 100,
+        the same limit rule the batch replay uses (M23/M24) — so a
+        prune can never remove the run ``/pipeline-runs/latest``
+        serves or the gauges on ``/metrics`` are labelled with. A
+        pruned task-path row for an old logical date means a later
+        re-run of that date starts a fresh row (``find_task_path_run_id``
+        finds nothing) instead of reusing the pruned one. With
+        ``dry_run`` set, nothing is deleted and the report describes
+        what a real prune would do. Returns the report dict
+        (``keep_per_source`` / ``dry_run`` / ``pruned`` / ``kept`` /
+        per-source ``kept`` / ``pruned`` / ``pruned_ids``);
+        ``pruned_ids`` are newest-first, like the listings.
+        """
+        if (not isinstance(keep_per_source, int)
+                or isinstance(keep_per_source, bool)
+                or keep_per_source < 1):
+            raise ValueError("keep_per_source must be a positive integer")
+        keep_per_source = min(keep_per_source, 100)
+        rows = self._conn.execute(
+            "SELECT id, result_json FROM pipeline_runs ORDER BY id DESC"
+        ).fetchall()
+        by_source: dict[str, list[int]] = {}
+        for r in rows:
+            try:
+                payload = json.loads(r["result_json"])
+            except (ValueError, TypeError):
+                payload = {}
+            source = (payload.get("source", "run-daily")
+                      if isinstance(payload, dict) else "run-daily")
+            by_source.setdefault(source, []).append(int(r["id"]))
+        per_source: dict[str, dict] = {}
+        pruned_ids: list[int] = []
+        kept_total = 0
+        for source in sorted(by_source):
+            ids = by_source[source]  # newest first (id DESC)
+            kept, pruned = ids[:keep_per_source], ids[keep_per_source:]
+            per_source[source] = {
+                "kept": len(kept), "pruned": len(pruned),
+                "pruned_ids": pruned,
+            }
+            pruned_ids.extend(pruned)
+            kept_total += len(kept)
+        if pruned_ids and not dry_run:
+            self._conn.execute(
+                "DELETE FROM pipeline_runs WHERE id IN (%s)"
+                % ",".join("?" * len(pruned_ids)),
+                pruned_ids,
+            )
+            self._conn.commit()
+        return {
+            "keep_per_source": keep_per_source,
+            "dry_run": bool(dry_run),
+            "pruned": len(pruned_ids),
+            "kept": kept_total,
+            "per_source": per_source,
+        }
 
     # --- stream consumption runs (M11) ------------------------------------
     def record_stream_consumption(self, result) -> int:
@@ -857,6 +1007,38 @@ class SqliteStore:
             (group,),
         ).fetchone()
         return self._stored_dead_letter_from_row(row) if row else None
+
+    def unreplayed_dead_letters(
+            self, group: str, limit: int = 20) -> list[StoredDeadLetter]:
+        """The group's unreplayed dead letters, oldest first (M23).
+
+        The batch form of ``oldest_unreplayed_dead_letter``: the
+        same ``not_replayed`` classification (no row in
+        ``dead_letter_replays`` for the letter and its own group),
+        the same oldest-first order (``recorded_at``, row id
+        breaking ties), up to ``limit`` letters. ``limit`` is
+        clamped to [1, 100], like the listings. Pending and
+        dead-lettered-again letters are skipped for the same
+        reasons as in M20: one already has a replay in flight,
+        the other's new dead letter is the candidate instead.
+        One query; no schema change (still version 6).
+        """
+        limit = max(1, min(int(limit), 100))
+        rows = self._conn.execute(
+            """
+            SELECT * FROM dead_letters dl
+            WHERE dl.group_name = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM dead_letter_replays r
+                  WHERE r.dead_letter_id = dl.id
+                    AND r.group_name = dl.group_name
+              )
+            ORDER BY dl.recorded_at ASC, dl.id ASC
+            LIMIT ?
+            """,
+            (group, limit),
+        ).fetchall()
+        return [self._stored_dead_letter_from_row(r) for r in rows]
 
     def dead_letter_totals_by_group(self) -> dict[str, int]:
         """Recorded dead letters per consumer group, one GROUP BY query.

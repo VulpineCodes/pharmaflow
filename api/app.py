@@ -186,6 +186,32 @@ def create_app(db_path: str | Path | None = None,
     unknown dead-letter id, 422 when the corrections are not a
     JSON object, 400 for a preview that cannot proceed, 503
     when no broker log directory is configured.
+
+    M23 batch replay of payload-valid letters: ``POST
+    /dead-letters/replay-batch`` sweeps a group's unreplayed
+    dead letters oldest first (``limit`` caps how many are
+    examined) and re-publishes each whose payload already
+    passes validation with no corrections — the state failures
+    a fix has since resolved. Letters needing corrections are
+    skipped and reported with their validation errors, not
+    replayed, and one unreadable letter never aborts the
+    batch. Returns the batch report (examined / replayed /
+    skipped plus one entry per letter); an empty queue is a
+    200 empty report, not a 404. 422 when the group is missing
+    or the limit is not a positive integer, 503 when no broker
+    log directory is configured.
+
+    M24 batch replay preview: ``POST
+    /dead-letters/replay-batch/preview`` is the dry run for
+    the M23 endpoint — same body, same letter selection, same
+    validation, but nothing is published and nothing is
+    recorded. It returns ``would_replay`` / ``would_skip``
+    counts plus one entry per examined letter; a
+    ``would_replay`` entry carries the exact payload a real
+    batch would publish, and a ``would_skip`` entry carries
+    the same errors the real batch would report. An empty
+    queue is a 200 empty preview; 422/503 keep the M23
+    meanings.
     """
     path = Path(db_path or os.environ.get("PHARMAFLOW_DB") or "pharmaflow.db")
     store = SqliteStore(path)
@@ -195,18 +221,25 @@ def create_app(db_path: str | Path | None = None,
         stream_groups = [g.strip() for g in env_groups.split(",") if g.strip()]
     app_state_stream = (Path(stream_dir), list(stream_groups)) if stream_dir else None
 
-    app = FastAPI(title="PharmaFlow API", version="0.17.0")
+    app = FastAPI(title="PharmaFlow API", version="0.21.0")
     app.state.store = store
     app.state.db_path = str(path)
 
     def _run_response(record):
-        """Serialise a StoredPipelineRun for the /pipeline-runs endpoints."""
+        """Serialise a StoredPipelineRun for the /pipeline-runs endpoints.
+
+        ``source`` tells the two recording paths apart (M25):
+        ``"task-path"`` for runs recorded through the Airflow-wired
+        task wrappers, ``"run-daily"`` for the local runner (M9 rows
+        carry no marker, so they default to the runner's name).
+        """
         return {
             "run_id": record.run_id,
             "logical_date": record.logical_date.isoformat(),
             "recorded_at": record.recorded_at,
             "succeeded": record.succeeded,
             "failed_task": record.failed_task,
+            "source": record.result_dict.get("source", "run-daily"),
             "outcomes": record.result_dict.get("outcomes", []),
         }
 
@@ -323,6 +356,39 @@ def create_app(db_path: str | Path | None = None,
         if record is None:
             raise HTTPException(status_code=404, detail="no pipeline runs recorded")
         return _run_response(record)
+
+    @app.post("/pipeline-runs/prune")
+    def pipeline_runs_prune(payload: dict | None = None):
+        """Prune old pipeline runs, keeping the newest per source (M27).
+
+        Body: ``{"keep_per_source": 10, "dry_run": false}`` — the
+        newest ``keep_per_source`` runs of each source (``"run-daily"``
+        and ``"task-path"``) are kept and the rest are deleted, so
+        the unbounded run history can be trimmed without ever
+        removing the latest run of a source (that is also the run
+        ``/pipeline-runs/latest`` serves and ``/metrics`` labels its
+        gauges with). ``keep_per_source`` defaults to 10 and clamps
+        to 100; ``dry_run`` reports what would be pruned without
+        deleting anything. Returns the prune report: ``pruned`` /
+        ``kept`` plus per-source ``kept`` / ``pruned`` /
+        ``pruned_ids``. 422 when ``keep_per_source`` is not a
+        positive integer.
+        """
+        from fastapi import HTTPException
+
+        body = payload or {}
+        keep = body.get("keep_per_source", 10)
+        if (not isinstance(keep, int) or isinstance(keep, bool)
+                or keep < 1):
+            raise HTTPException(
+                status_code=422,
+                detail="keep_per_source must be a positive integer")
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise HTTPException(
+                status_code=422, detail="dry_run must be a boolean")
+        return store.prune_pipeline_runs(
+            keep_per_source=keep, dry_run=dry_run)
 
     @app.get("/stream-consumption")
     def stream_consumption(group: str | None = Query(default=None),
@@ -734,6 +800,98 @@ def create_app(db_path: str | Path | None = None,
             raise HTTPException(status_code=400, detail=msg) from exc
         return preview.to_dict()
 
+    @app.post("/dead-letters/replay-batch")
+    def dead_letter_replay_batch(payload: dict | None = None):
+        """Replay a group's payload-valid unreplayed letters (M23).
+
+        Body: ``{"group": "...", "limit": 20}`` — the group is
+        required; ``limit`` caps how many unreplayed letters are
+        examined, oldest first (default 20, max 100). Each
+        examined letter whose payload already passes validation
+        with no corrections is re-published unchanged through
+        the same path as a single replay; letters needing
+        corrections are skipped and reported with their
+        validation errors, and a letter that cannot be read
+        back from the broker is skipped with that error, so one
+        bad letter never aborts the batch. Returns the batch
+        report: ``examined`` / ``replayed`` / ``skipped`` plus
+        one entry per letter (``replayed`` entries name the
+        recorded replay and its broker coordinates). An empty
+        queue is a 200 empty report. 422 when the group is
+        missing or the limit is not a positive integer, 503
+        when no broker log directory is configured
+        (``PHARMAFLOW_STREAM_LOG_DIR``).
+        """
+        from fastapi import HTTPException
+
+        from pharmaflow.streaming import replay_valid_dead_letters
+
+        if app_state_stream is None:
+            raise HTTPException(
+                status_code=503,
+                detail="dead-letter replay requires a broker log directory "
+                       "(set PHARMAFLOW_STREAM_LOG_DIR)")
+        log_dir, _groups = app_state_stream
+        body = payload or {}
+        group = body.get("group")
+        if not isinstance(group, str) or not group.strip():
+            raise HTTPException(status_code=422,
+                                detail="group is required")
+        limit = body.get("limit", 20)
+        if (not isinstance(limit, int) or isinstance(limit, bool)
+                or limit < 1):
+            raise HTTPException(
+                status_code=422,
+                detail="limit must be a positive integer")
+        result = replay_valid_dead_letters(
+            log_dir, path, group.strip(), limit=limit)
+        return result.to_dict()
+
+    @app.post("/dead-letters/replay-batch/preview")
+    def dead_letter_replay_batch_preview(payload: dict | None = None):
+        """Preview a batch replay without publishing anything (M24).
+
+        Body: ``{"group": "...", "limit": 20}`` — the same body
+        as ``POST /dead-letters/replay-batch``. The letters
+        selected, the original records read back, and the
+        validation run are exactly the M23 ones; the difference
+        is that nothing is published to the broker and nothing
+        is recorded, so every examined letter stays a candidate
+        for the real batch. Returns the preview report:
+        ``examined`` / ``would_replay`` / ``would_skip`` plus
+        one entry per letter (a ``would_replay`` entry carries
+        the exact payload a real batch would publish; a
+        ``would_skip`` entry carries the same errors the real
+        batch would report). An empty queue is a 200 empty
+        preview. 422 when the group is missing or the limit is
+        not a positive integer, 503 when no broker log
+        directory is configured (``PHARMAFLOW_STREAM_LOG_DIR``).
+        """
+        from fastapi import HTTPException
+
+        from pharmaflow.streaming import preview_batch_replay
+
+        if app_state_stream is None:
+            raise HTTPException(
+                status_code=503,
+                detail="dead-letter replay requires a broker log directory "
+                       "(set PHARMAFLOW_STREAM_LOG_DIR)")
+        log_dir, _groups = app_state_stream
+        body = payload or {}
+        group = body.get("group")
+        if not isinstance(group, str) or not group.strip():
+            raise HTTPException(status_code=422,
+                                detail="group is required")
+        limit = body.get("limit", 20)
+        if (not isinstance(limit, int) or isinstance(limit, bool)
+                or limit < 1):
+            raise HTTPException(
+                status_code=422,
+                detail="limit must be a positive integer")
+        result = preview_batch_replay(
+            log_dir, path, group.strip(), limit=limit)
+        return result.to_dict()
+
     @app.get("/dead-letter-replays")
     def dead_letter_replays(dead_letter_id: int | None = Query(default=None),
                             group: str | None = Query(default=None),
@@ -894,6 +1052,7 @@ def create_app(db_path: str | Path | None = None,
                 PipelineResult.from_dict(latest.result_dict),
                 logical_date=latest.logical_date,
                 runs_total=store.count_pipeline_runs(),
+                source=latest.result_dict.get("source", "run-daily"),
             )
         # M11: stream-consumption gauges sum over recorded, completed
         # consume runs, per group — so they survive process restarts.

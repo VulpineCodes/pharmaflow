@@ -136,19 +136,49 @@ def _create_raw_from_csvs(con, data_dir: Path) -> None:
     )
 
 
+def _drop_existing_objects(con, names: tuple[str, ...]) -> None:
+    """Drop existing warehouse objects by their catalogued kind.
+
+    DuckDB keeps views and tables in one catalog namespace, and
+    ``DROP TABLE`` on a view (or ``DROP VIEW`` on a table) raises a
+    catalog error instead of dropping. A previous successful run
+    leaves ``stg_*`` as views and ``inventory_current`` as a table,
+    so a fixed ``DROP TABLE`` cleanup made every re-run over the
+    same warehouse file fail at transform (M26). Look the kind up
+    in ``information_schema.tables`` and drop each object with the
+    matching statement. ``names`` stays in dependency order
+    (``inventory_current`` first: it reads the ``stg_*`` views).
+    """
+    for name in names:
+        row = con.execute(
+            "SELECT table_type FROM information_schema.tables "
+            "WHERE table_schema = 'main' AND table_name = ?",
+            [name],
+        ).fetchone()
+        if row is None:
+            continue
+        kind = "VIEW" if row[0] == "VIEW" else "TABLE"
+        con.execute(f"DROP {kind} {name}")
+
+
 def run_transform(db_path: str | Path | None = None,
                   duckdb_path: str | Path | None = None,
                   data_dir: str | Path | None = None) -> TransformResult:
-    """Execute staging→mart models + schema tests. Raises on SQL errors."""
+    """Execute staging→mart models + schema tests. Raises on SQL errors.
+
+    Re-running over a warehouse file a previous run created is
+    idempotent: the existing models and raw tables are dropped first
+    (by catalogued kind, see :func:`_drop_existing_objects`) and
+    rebuilt, so a backfill re-run of a completed date completes
+    instead of failing at transform (M26).
+    """
     if data_dir is None and db_path is None:
         raise ValueError("run_transform needs db_path (SQLite store) or data_dir (CSV seeds)")
     con = duckdb.connect(str(duckdb_path) if duckdb_path else ":memory:")
     try:
         # Fresh rebuild: re-running the transform is idempotent.
-        for name in ("inventory_current", "stg_inventory", "stg_sales",
-                     "raw_inventory", "raw_sales"):
-            con.execute(f"DROP TABLE IF EXISTS {name}")
-            con.execute(f"DROP VIEW IF EXISTS {name}")
+        _drop_existing_objects(con, ("inventory_current", "stg_inventory", "stg_sales",
+                                     "raw_inventory", "raw_sales"))
         if data_dir is not None:
             _create_raw_from_csvs(con, Path(data_dir))
         else:

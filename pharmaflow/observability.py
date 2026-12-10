@@ -367,7 +367,8 @@ def render_dead_letter_queue_summary_prometheus(
 # Pipeline outcome
 # ---------------------------------------------------------------------------
 
-def render_pipeline_prometheus(result, logical_date=None, runs_total=None) -> str:
+def render_pipeline_prometheus(result, logical_date=None, runs_total=None,
+                               source=None) -> str:
     """Render a :class:`PipelineResult` (M3) as Prometheus gauges.
 
     ``result`` is duck-typed (``succeeded`` + ``outcomes`` with
@@ -383,9 +384,18 @@ def render_pipeline_prometheus(result, logical_date=None, runs_total=None) -> st
     ``runs_total`` is given, a ``pharmaflow_pipeline_runs_total``
     gauge records how many runs are stored, so "no gauges" (no runs
     yet) is distinguishable from a scrape failure.
+
+    M25: when ``source`` is given, the per-task gauges also carry a
+    ``source`` label (``"run-daily"`` or ``"task-path"``) so a scrape
+    can tell which recording path produced the latest run; without
+    it the output is exactly the M9 form.
     """
     lines: list[str] = []
-    extra = {"logical_date": str(logical_date)} if logical_date is not None else {}
+    extra: dict[str, str] = {}
+    if logical_date is not None:
+        extra["logical_date"] = str(logical_date)
+    if source is not None:
+        extra["source"] = str(source)
     lines.append("# HELP pharmaflow_pipeline_succeeded Whether the daily pipeline run succeeded (1) or not (0).")
     lines.append("# TYPE pharmaflow_pipeline_succeeded gauge")
     lines.append(

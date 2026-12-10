@@ -52,6 +52,31 @@ task callables, not `run_daily`, so runs executed under Airflow are
 not recorded by this mechanism. Only local `run-daily` executions
 are. That is a stated limit, not an oversight to paper over.
 
+## Pipeline-run retention (M27)
+
+The `pipeline_runs` table grows without bound — every completed run
+appends, including same-date re-runs and both recording paths
+(`run-daily` and the M25 task path). Retention is a per-source
+count: `prune_pipeline_runs` keeps the newest `keep_per_source`
+rows of each source and deletes the rest. The latest run of every
+source is kept by construction (`keep_per_source` below 1 is an
+error, above 100 clamps to 100), so a prune can never remove the
+run `/pipeline-runs/latest` serves or the gauges on `/metrics`
+are labelled with; `pharmaflow_pipeline_runs_total` drops to the
+kept count. A pruned task-path row for an old logical date means a
+later re-run of that date starts a fresh row instead of reusing
+the pruned one. No schema change, still version 6.
+
+```bash
+python -m pharmaflow pipeline-runs-prune --db pharmaflow.db --keep-per-source 10
+python -m pharmaflow pipeline-runs-prune --db pharmaflow.db --keep-per-source 10 --dry-run
+curl -X POST localhost:8000/pipeline-runs/prune -d '{"keep_per_source": 10}'
+```
+
+`--dry-run` (and `"dry_run": true`) reports what would be pruned
+without deleting anything. A `keep_per_source` that is not a
+positive integer is a 422 on the API and an exit-2 error on the CLI.
+
 ## Using it
 
 ```bash

@@ -163,7 +163,9 @@ class PipelineResult:
 
     @property
     def succeeded(self) -> bool:
-        return all(o.status == "success" for o in self.outcomes)
+        # A run with no recorded outcomes has not succeeded: it is an
+        # abandoned task-path row (M25), not a green run.
+        return bool(self.outcomes) and all(o.status == "success" for o in self.outcomes)
 
     @property
     def failed_task(self) -> str | None:
@@ -177,6 +179,33 @@ class PipelineResult:
             if o.name == name:
                 return o.status
         raise KeyError(name)
+
+
+# --- shared task execution (M25) ------------------------------------------
+
+def execute_task_with_retries(fn, retries: int = 2) -> TaskOutcome:
+    """Run one task callable with Airflow-style retries.
+
+    ``retries`` is the number of *extra* attempts after the first, so
+    ``retries=2`` means up to 3 attempts. The returned outcome carries
+    the task's name (from the callable), the attempt count, the task's
+    result dict on success, or the ``Type: message`` error on failure.
+    Shared by ``run_daily`` and the task-path recorder
+    (:mod:`pharmaflow.task_run`, M25) so both paths retry identically.
+    """
+    outcome = TaskOutcome(name=getattr(fn, "__name__", "task"),
+                          status="failed", attempts=0)
+    for attempt in range(1, retries + 2):
+        outcome.attempts = attempt
+        try:
+            outcome.result = fn()
+            outcome.status = "success"
+            outcome.error = None
+            break
+        except Exception as exc:  # task failure: retry, then report it
+            outcome.error = f"{type(exc).__name__}: {exc}"
+            outcome.result = None
+    return outcome
 
 
 def run_daily(db_path: str | Path, data_dir: str | Path,
@@ -214,21 +243,10 @@ def run_daily(db_path: str | Path, data_dir: str | Path,
         if blocked:
             result.outcomes.append(TaskOutcome(name=name, status="skipped", attempts=0))
             continue
-        outcome = TaskOutcome(name=name, status="failed", attempts=0)
-        for attempt in range(1, retries + 2):
-            outcome.attempts = attempt
-            try:
-                outcome.result = fn()
-                outcome.status = "success"
-                outcome.error = None
-                break
-            except Exception as exc:  # task failure: retry, then abort pipeline
-                outcome.error = f"{type(exc).__name__}: {exc}"
-                outcome.result = None
+        outcome = execute_task_with_retries(fn, retries=retries)
+        outcome.name = name
         if outcome.status != "success":
             blocked = True
-            # Keep the traceback available to callers debugging locally.
-            outcome.error = outcome.error or "unknown failure"
         result.outcomes.append(outcome)
     if persist:
         store = SqliteStore(db_path)

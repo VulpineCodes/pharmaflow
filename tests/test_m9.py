@@ -253,7 +253,8 @@ def test_api_pipeline_runs_endpoints(tmp_path):
         runs = client.get("/pipeline-runs?limit=5").json()
         assert len(runs) == 1 and runs[0]["run_id"] == 1
         metrics = client.get("/metrics").text
-        assert 'pharmaflow_pipeline_succeeded{logical_date="2026-10-22"} 1' in metrics
+        # M25: the pipeline gauges also carry the recording-path label.
+        assert 'pharmaflow_pipeline_succeeded{logical_date="2026-10-22",source="run-daily"} 1' in metrics
         assert "pharmaflow_pipeline_runs_total 1" in metrics
 
 
